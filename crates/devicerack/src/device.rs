@@ -61,8 +61,12 @@ impl SshChannelConfig {
     }
 
     /// 投影为凭据库条目（端点固定默认 shell——v1 不做端点管理）。
+    /// allow_legacy_mac 恒 false：devicerack 通道配置尚未暴露该开关
+    /// （serial-studio v0.22 的按主机 legacy MAC），设备通道需要时再上——
+    /// 届时 SshChannelConfig 加字段透传即可。
     pub fn to_host_record(&self) -> ss_server::ssh::SshHostRecord {
         ss_server::ssh::SshHostRecord {
+            allow_legacy_mac: false,
             id: self.id.clone(),
             host: self.host.trim().into(),
             port: self.port,
