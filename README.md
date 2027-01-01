@@ -6,7 +6,7 @@ A **network device management platform** for AI-driven device debugging: devices
 
 devicerack and Serial Studio share one core but take different views: Serial Studio stands on the connection side (a serial terminal tool); devicerack stands on the device side (connections are just access channels to a device).
 
-<p><img src="../../docs/screenshot-rack.png" width="720" alt="devicerack topology overview"></p>
+<p><img src="docs/screenshot-rack.png" width="720" alt="devicerack topology overview"></p>
 
 ## ✨ Features
 
@@ -33,12 +33,14 @@ Dependency chain `devicerack → device-service → device-runtime → ss-device
 
 Rust + axum + tokio · React 18 + Vite + React Flow · rust-embed (SPA served from a single binary)
 
+> Requires read access to the private wuyan19/device-core repository. Use Git CLI authentication and set CARGO_NET_GIT_FETCH_WITH_CLI=true.
+
 ## 🚀 Getting started
 
 ```bash
 # build frontend + release binary
-npm --prefix ui-rack install && npm --prefix ui-rack run build
-cargo build --release -p devicerack
+npm --prefix ui-rack ci && npm --prefix ui-rack run build
+cargo build --locked --release -p devicerack
 
 # run (default 0.0.0.0:18800, distinct from serial-studio's 18700; isolated config dir)
 ./target/release/devicerack
@@ -83,4 +85,4 @@ docs/              screenshot-rack.png
 
 ## 📄 License
 
-[MIT](../../LICENSE)
+[MIT](LICENSE)

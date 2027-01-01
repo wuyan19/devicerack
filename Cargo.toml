@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = ["crates/devicerack", "crates/devicerack-tauri"]
+
+[workspace.package]
+version = "0.26.2"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+device-service = { git = "https://github.com/wuyan19/device-core.git", rev = "556397baf12935780b1a2ad279c491aecc8e685b" }
+device-runtime = { git = "https://github.com/wuyan19/device-core.git", rev = "556397baf12935780b1a2ad279c491aecc8e685b" }
+# 内部 crate
+ss-credentials = { git = "https://github.com/wuyan19/device-core.git", rev = "556397baf12935780b1a2ad279c491aecc8e685b" }
+ss-core = { git = "https://github.com/wuyan19/device-core.git", rev = "556397baf12935780b1a2ad279c491aecc8e685b" }
+ss-device = { git = "https://github.com/wuyan19/device-core.git", rev = "556397baf12935780b1a2ad279c491aecc8e685b" }
+
+# 异步运行时
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+
+# 序列化
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# 错误处理
+anyhow = "1.0"
+thiserror = "1.0"
+
+# 日志
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Web 框架（统一 HTTP + WS + MCP）
+axum = { version = "0.7", features = ["ws"] }
+
+# MCP 官方 SDK：/mcp 端点的 Streamable HTTP 协议壳（工具逻辑在 mcp.rs JSON 面）
+rmcp = { version = "3.11", features = ["server", "transport-streamable-http-server"] }
+
+# 串口
+serialport = "4.7"
+
+# 本地时间格式化（脚本日志落盘：行时间戳 + 日志文件名时间戳）
+chrono = "0.4"
+
+# 字节
+bytes = "1.7"
+
+# 编码
+hex = "0.4"
+
+# 命令行
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,9 @@
+/target/
+/ui-rack/node_modules/
+/ui-rack/dist/
+/crates/devicerack-tauri/gen/
+/config/
+.env
+*.key*
+/.tauri/
+/.device-core/

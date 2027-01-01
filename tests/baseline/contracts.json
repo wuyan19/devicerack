@@ -1,0 +1,80 @@
+{
+  "dr": {
+    "ws": {
+      "pong": {
+        "type": "pong"
+      },
+      "version": {
+        "type": "version",
+        "version": "0.26.2",
+        "enable_scripting": false,
+        "binary_write_v1": true,
+        "instance_id": "fixture-devicerack"
+      }
+    },
+    "portsStatus": 200,
+    "mcp": {
+      "server": {
+        "name": "devicerack",
+        "version": "0.26.2"
+      },
+      "protocol": "2024-11-05",
+      "tools": [
+        "acquire_lease",
+        "close_session",
+        "exec_command",
+        "get_device",
+        "get_topology",
+        "list_my_leases",
+        "open_session",
+        "read_output",
+        "release_lease",
+        "renew_lease",
+        "send_input"
+      ],
+      "prompts": [
+        "serial_script_guide",
+        "serial_usage_guide"
+      ],
+      "name": "list_my_leases",
+      "call": {
+        "content": [
+          {
+            "type": "text",
+            "text": "本会话当前无活跃租约。"
+          }
+        ]
+      },
+      "deleteStatus": 202
+    },
+    "topology": {
+      "migrated": {
+        "id": "fixture-topology",
+        "name": "baseline",
+        "description": "",
+        "members": [
+          {
+            "device": "<device>",
+            "x": 0,
+            "y": 0,
+            "note": "offline"
+          }
+        ],
+        "links": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      },
+      "created": {
+        "id": "<new>",
+        "name": "second",
+        "description": "",
+        "members": [],
+        "links": [],
+        "created_at": "<time>",
+        "updated_at": "<time>"
+      },
+      "status": 201,
+      "event": "event: topo_changed\ndata: 1"
+    }
+  }
+}

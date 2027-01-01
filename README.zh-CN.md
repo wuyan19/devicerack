@@ -6,7 +6,7 @@
 
 与 Serial Studio 同底座、不同视角：Serial Studio 站在连接一侧（串口终端工具），devicerack 站在设备一侧（连接只是设备的访问通道）。
 
-<p><img src="../../docs/screenshot-rack.png" width="720" alt="devicerack 拓扑总览"></p>
+<p><img src="docs/screenshot-rack.png" width="720" alt="devicerack 拓扑总览"></p>
 
 ## ✨ 功能特性
 
@@ -33,12 +33,14 @@
 
 Rust + axum + tokio · React 18 + Vite + React Flow · rust-embed（单二进制交付 SPA）
 
+> 需要私有仓库 wuyan19/device-core 的读取权限。配置 Git 登录并设置 CARGO_NET_GIT_FETCH_WITH_CLI=true。
+
 ## 🚀 快速开始
 
 ```bash
 # 构建前端 + release 二进制
-npm --prefix ui-rack install && npm --prefix ui-rack run build
-cargo build --release -p devicerack
+npm --prefix ui-rack ci && npm --prefix ui-rack run build
+cargo build --locked --release -p devicerack
 
 # 运行（默认 0.0.0.0:18800，错开 serial-studio 的 18700；配置目录独立）
 ./target/release/devicerack
@@ -82,4 +84,4 @@ docs/              screenshot-rack.png
 
 ## 📄 许可证
 
-[MIT](../../LICENSE)
+[MIT](LICENSE)
