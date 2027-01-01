@@ -33,7 +33,7 @@ Dependency chain `devicerack → device-service → device-runtime → ss-device
 
 Rust + axum + tokio · React 18 + Vite + React Flow · rust-embed (SPA served from a single binary)
 
-> Requires read access to the private wuyan19/device-core repository. Use Git CLI authentication and set CARGO_NET_GIT_FETCH_WITH_CLI=true.
+> This project shares [DeviceCore](https://github.com/wuyan19/device-core) with [Serial Studio](https://github.com/wuyan19/serial-studio). Cargo fetches the pinned revision automatically.
 
 ## 🚀 Getting started
 

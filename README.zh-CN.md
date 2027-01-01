@@ -33,7 +33,7 @@
 
 Rust + axum + tokio · React 18 + Vite + React Flow · rust-embed（单二进制交付 SPA）
 
-> 需要私有仓库 wuyan19/device-core 的读取权限。配置 Git 登录并设置 CARGO_NET_GIT_FETCH_WITH_CLI=true。
+> 本项目与 [Serial Studio](https://github.com/wuyan19/serial-studio) 共用开源的 [DeviceCore](https://github.com/wuyan19/device-core)。Cargo 会自动拉取仓库中固定的版本。
 
 ## 🚀 快速开始
 
