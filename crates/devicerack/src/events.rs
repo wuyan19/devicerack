@@ -21,5 +21,8 @@ pub async fn sse(
         .filter_map(|_| Some(Ok(Event::default().event("topo_changed").data("1"))));
     let lease = BroadcastStream::new(state.lease_bus.subscribe())
         .filter_map(|_| Some(Ok(Event::default().event("lease_changed").data("1"))));
-    Sse::new(futures_util::stream::select(topo, lease)).keep_alive(KeepAlive::default())
+    let stop = state.base.connections.cancellation();
+    Sse::new(futures_util::StreamExt::take_until(
+        futures_util::stream::select(topo, lease), stop.cancelled_owned()
+    )).keep_alive(KeepAlive::default())
 }

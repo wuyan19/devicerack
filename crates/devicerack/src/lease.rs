@@ -13,13 +13,13 @@
 use crate::audit;
 use crate::device;
 use serde::{Deserialize, Serialize};
-use ss_server::AppState;
+use device_runtime::DeviceRuntime;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// 租约配置（配置目录 lease.json；不存在用默认）。独立文件而非并入
-/// settings.json——settings.json 的写方是 ss-server（字段白名单），
+/// settings.json——settings.json 的写方是 settings 模块（字段白名单），
 /// 拓扑域自持配置避免互相覆盖。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseConfig {
@@ -52,7 +52,7 @@ impl Default for LeaseConfig {
 }
 
 pub fn load_config() -> LeaseConfig {
-    ss_server::config::config_dir()
+    device_service::config::config_dir()
         .map(|d| d.join("lease.json"))
         .filter(|p| p.exists())
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -63,7 +63,7 @@ pub fn load_config() -> LeaseConfig {
 /// 写 lease.json（设置面板用；temp+rename 原子替换，同 settings.json 模式）。
 /// 运行中的 LeaseManager 配置在启动时定格——新值重启进程生效。
 pub fn save_config(cfg: &LeaseConfig) -> Result<(), String> {
-    let p = ss_server::config::config_dir()
+    let p = device_service::config::config_dir()
         .map(|d| d.join("lease.json"))
         .ok_or("无法定位配置目录")?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
@@ -145,46 +145,78 @@ pub enum AcquireError {
 }
 
 pub struct LeaseManager {
+    closing: std::sync::atomic::AtomicBool,
     leases: Mutex<Vec<Lease>>,
     pub cfg: LeaseConfig,
     bus: broadcast::Sender<()>,
     /// I/O 会话联动（设备本体论工具面的连接收回）。构造后注入（SessionManager
     /// 构造需要 LeaseManager，避免循环依赖）；None = 未注入（纯闸测试场景）。
-    sessions: Mutex<Option<Arc<crate::session::SessionManager>>>,
+    sessions: Mutex<std::sync::Weak<crate::session::SessionManager>>,
+    pending: Mutex<std::collections::HashSet<String>>,
 }
 
 impl LeaseManager {
     pub fn new(cfg: LeaseConfig, bus: broadcast::Sender<()>) -> Arc<Self> {
         Arc::new(Self {
+            closing: Default::default(),
             leases: Mutex::new(Vec::new()),
             cfg,
             bus,
-            sessions: Mutex::new(None),
+            sessions: Mutex::new(Default::default()),
+            pending: Mutex::new(Default::default()),
         })
     }
 
     /// 注入 I/O 会话管理器（TopoState::create 组装时调用一次）。
     pub fn attach_sessions(&self, sm: Arc<crate::session::SessionManager>) {
-        *self.sessions.lock().expect("session mgr slot poisoned") = Some(sm);
+        *self.sessions.lock().expect("session mgr slot poisoned") = Arc::downgrade(&sm);
     }
 
-    /// 释放路径统一联动：收回该 token 在这些设备上建立的 I/O 会话连接。
-    /// pub：release（同步）的调用方在 async 上下文补做收回。
-    pub async fn reclaim_sessions(
-        &self,
-        token: &str,
-        device_ids: &[String],
-        state: &AppState,
-    ) -> Vec<String> {
-        let sm = self
-            .sessions
-            .lock()
-            .expect("session mgr slot poisoned")
-            .clone();
-        match sm {
-            Some(sm) => sm.reclaim_for_devices(token, device_ids, state).await,
-            None => Vec::new(),
+    // 每次申请产生独立 UUID。移除和登记清理在同一租约表临界区完成。
+    pub(crate) fn stop_grants(&self) {
+        let mut leases = self.leases.lock().unwrap();
+        self.closing.store(true, std::sync::atomic::Ordering::Release);
+        for lease in leases.drain(..) {
+            self.retire(&lease);
         }
+        let _ = self.bus.send(());
+    }
+
+    pub(crate) fn pending_ids(&self) -> Vec<String> {
+        self.pending.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn retire(&self, lease: &Lease) {
+        self.pending.lock().unwrap().insert(lease.id.clone());
+    }
+
+    pub(crate) fn active(&self, id: &str) -> bool {
+        self.leases
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.id == id && l.expires_at > chrono::Local::now())
+    }
+
+    pub async fn reclaim_sessions(&self, id: &str, state: &DeviceRuntime) -> Vec<String> {
+        let sm = self.sessions.lock().unwrap().upgrade();
+        let mut closed = Vec::new();
+        if let Some(sm) = sm {
+            if !sm.reclaim(id, state, &mut closed).await {
+                tracing::warn!(lease = id, "通道回收未完成，下一轮重试");
+                return closed;
+            }
+        }
+        self.pending.lock().unwrap().remove(id);
+        closed
+    }
+
+    pub(crate) fn port_lease(&self, token: &str, port: &str) -> Result<String, String> {
+        device::device_of_port(port)
+            .and_then(|d| self.lease_of_device(&d.id))
+            .filter(|l| l.token == token)
+            .map(|l| l.id)
+            .ok_or_else(|| "未持有效租约".into())
     }
 
     pub fn gate_enabled(&self) -> bool {
@@ -301,6 +333,9 @@ impl LeaseManager {
     ) -> Result<Lease, AcquireError> {
         let grants = expand_scope(scope).map_err(AcquireError::Invalid)?;
         let mut leases = self.leases.lock().expect("lease lock poisoned");
+        if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(AcquireError::Invalid("host closing".into()));
+        }
         self.drop_expired_locked(&mut leases);
 
         let mut conflicts: Vec<Conflict> = Vec::new();
@@ -388,6 +423,7 @@ impl LeaseManager {
             return Err(format!("租约 {} 不属于当前会话（token 不匹配）", lease_id));
         }
         let removed = leases.remove(pos);
+        self.retire(&removed);
         let keys: Vec<String> = removed.grants.iter().map(|g| g.device.clone()).collect();
         audit::log(
             audit::EV_RELEASE,
@@ -404,43 +440,19 @@ impl LeaseManager {
 
     /// 人工抢占（Web 占用中心）：不验 token。写闸即时对该会话生效；顺带收回
     /// 该会话在租约设备全部通道端口中经 MCP 开的口（人开的口不受影响）。
-    pub async fn force_release(&self, lease_id: &str, state: &AppState) -> Result<Lease, String> {
-        // 过期即收（含影子缓冲清理；不再等 sweep tick）。锁外 await：
-        // leases 锁是 std Mutex，guard 跨 await 会毒化 future 的 Send。
-        let expired = {
-            let mut leases = self.leases.lock().expect("lease lock poisoned");
-            self.drop_expired_locked(&mut leases)
-        };
-        for l in &expired {
-            self.reclaim_sessions(&l.token, &l.grants_ids(), state)
-                .await;
-        }
+    pub async fn force_release(&self, lease_id: &str, state: &DeviceRuntime) -> Result<Lease, String> {
         let removed = {
-            let mut leases = self.leases.lock().expect("lease lock poisoned");
+            let mut leases = self.leases.lock().unwrap();
+            self.drop_expired_locked(&mut leases);
             let pos = leases
                 .iter()
                 .position(|l| l.id == lease_id)
                 .ok_or_else(|| format!("租约不存在: {lease_id}"))?;
-            leases.remove(pos)
+            let lease = leases.remove(pos);
+            self.retire(&lease);
+            lease
         };
-        // I/O 会话联动（设备本体论工具面的连接与影子缓冲）
-        self.reclaim_sessions(&removed.token, &removed.grants_ids(), state)
-            .await;
-        let mut closed: Vec<String> = Vec::new();
-        if let Some(sid) = ss_server::mcp::mcp_session_of(&removed.token) {
-            let open = state.manager.list_open_ports().await;
-            for g in &removed.grants {
-                if let Some(dev) = device::find(&g.device) {
-                    for port in device::open_ports_of_device(&dev, &open) {
-                        if let Ok(outcome) = state.manager.release(&port, sid).await {
-                            if !matches!(outcome, ss_core::ReleaseOutcome::NotHeld) {
-                                closed.push(port);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let closed = self.reclaim_sessions(&removed.id, state).await;
         let keys: Vec<String> = removed.grants.iter().map(|g| g.device.clone()).collect();
         let mut detail = format!("原持有会话 {}", removed.token);
         if !closed.is_empty() {
@@ -536,23 +548,18 @@ impl LeaseManager {
     }
 
     /// 定时清扫（main 每分钟跑一次；读路径已惰性清扫，这里是兜底）。
-    /// 过期即联动收回 I/O 会话（无 AppState 的惰性路径不收——≤60s 窗口内
-    /// 旧 agent 已死不写、新 agent Attach 语义与多持有者一致）。
-    pub async fn sweep(&self, state: &AppState) {
-        let expired = {
-            let mut leases = self.leases.lock().expect("lease lock poisoned");
-            self.drop_expired_locked(&mut leases)
-        };
-        for l in &expired {
-            self.reclaim_sessions(&l.token, &l.grants_ids(), state)
-                .await;
+    /// 同步路径先撤销写权并登记待清理项，下一轮统一回收。
+    pub async fn sweep(&self, state: &DeviceRuntime) {
+        self.drop_expired_locked(&mut self.leases.lock().unwrap());
+        let pending = self.pending.lock().unwrap().clone();
+        for id in pending {
+            self.reclaim_sessions(&id, state).await;
         }
     }
 
-    /// 锁内清扫过期租约（逐条审计 expire），返回本轮过期清单（联动收回用）。
-    fn drop_expired_locked(&self, leases: &mut Vec<Lease>) -> Vec<Lease> {
+    fn drop_expired_locked(&self, leases: &mut Vec<Lease>) {
         let now = chrono::Local::now();
-        let mut expired = Vec::new();
+        let mut changed = false;
         let mut i = 0;
         while i < leases.len() {
             if leases[i].expires_at <= now {
@@ -566,12 +573,15 @@ impl LeaseManager {
                     &keys,
                     "TTL 到期",
                 );
-                expired.push(l);
+                self.retire(&l);
+                changed = true;
             } else {
                 i += 1;
             }
         }
-        expired
+        if changed {
+            let _ = self.bus.send(());
+        }
     }
 
     /// 测试钩子：把租约到期时间拨到过去（验证惰性清扫/闸拒绝）。
@@ -653,7 +663,7 @@ mod tests {
         LeaseManager::new(cfg, tx)
     }
 
-    fn seed_device(state: &AppState, name: &str, channels: Vec<Channel>) -> crate::device::Device {
+    fn seed_device(state: &DeviceRuntime, name: &str, channels: Vec<Channel>) -> crate::device::Device {
         device::create(
             &DeviceInput {
                 name: name.into(),

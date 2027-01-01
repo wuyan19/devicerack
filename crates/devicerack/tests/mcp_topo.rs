@@ -1,10 +1,8 @@
 //! 设备本体论工具面（发现/租约/通道 I/O/管理）的 MCP 集成测试：经
-//! ss_server::mcp 的 handle_request(_with) 走完整 JSON-RPC 调度链（principal
+//! device_service::mcp 的 handle_request(_with) 走完整 JSON-RPC 调度链（principal
 //! 解析、写闸 intercept、扩展分发）。分叉声明：内置 serial_* 隐藏、管理面隐藏。
 
 use serde_json::Value;
-use std::sync::Arc;
-use devicerack::mcp_topo::TopoTools;
 use devicerack::test_support::{
     ensure_test_config_dir, make_state, reset_stores, unique_name, STORE_LOCK,
 };
@@ -13,24 +11,18 @@ use devicerack::TopoState;
 fn state_with_tools() -> TopoState {
     ensure_test_config_dir();
     reset_stores();
-    let mut ts = TopoState::create(make_state());
-    ts.base.mcp_extensions = vec![Arc::new(TopoTools {
-        bus: (*ts.topo_bus).clone(),
-        leases: Arc::clone(&ts.leases),
-        sessions: Arc::clone(&ts.sessions),
-    })];
-    ts
+    TopoState::create(make_state())
 }
 
 async fn call(state: &TopoState, body: &str) -> Value {
-    ss_server::mcp::handle_request(body, &state.base)
+    device_service::mcp::handle_request(body, &state.base)
         .await
         .expect("带 id 的请求必有响应")
 }
 
 /// 以指定 principal（模拟 Mcp-Session-Id 头回传）调用。
 async fn call_as(state: &TopoState, token: &str, body: &str) -> Value {
-    ss_server::mcp::handle_request_with(Some(token), body, &state.base)
+    device_service::mcp::handle_request_with(Some(token), body, &state.base)
         .await
         .expect("带 id 的请求必有响应")
 }

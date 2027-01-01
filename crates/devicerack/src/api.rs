@@ -1,6 +1,6 @@
 //! 拓扑 REST 接口（/api/topologies CRUD）与组装状态 TopoState。
 //!
-//! 通知走独立 SSE 通道（/api/events，见 events.rs），不改 ss-server 的 WS 协议——
+//! 通知走独立 SSE 通道（/api/events，见 events.rs），沿用共享 WS 协议——
 //! 这是设计文档 §6 的实现修正：命令面 REST、通知面 SSE，拓扑数据变更频率低，
 //! 无需把 ui-rack 绑进串口终端的 WS 词典。
 
@@ -14,17 +14,17 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
-use ss_server::AppState;
-use ss_server::PortView;
+use device_service::ServiceState;
+use device_service::PortView;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// devicerack 组装状态：ss-server 共享运行时 + 拓扑/租约两条变更广播 + 租约管理器
+/// devicerack 组装状态：device-service 共享运行时 + 拓扑/租约两条变更广播 + 租约管理器
 /// + I/O 会话管理器（设备本体论工具面的连接/影子缓冲）。
 /// bus 是空通道语义（收发双方只关心"变了"，不传载荷）。
 #[derive(Clone)]
 pub struct TopoState {
-    pub base: AppState,
+    pub base: ServiceState,
     pub topo_bus: Arc<broadcast::Sender<()>>,
     pub lease_bus: Arc<broadcast::Sender<()>>,
     pub leases: Arc<lease::LeaseManager>,
@@ -34,12 +34,24 @@ pub struct TopoState {
 impl TopoState {
     /// 生产组装点：总线 + 租约管理器（配置读 lease.json）+ 会话管理器
     /// （租约管理器注入会话联动回调——释放/过期收回 I/O 连接）。
-    pub fn create(base: AppState) -> TopoState {
+    pub fn create(mut base: ServiceState) -> TopoState {
         let (ttx, _) = broadcast::channel(16);
         let (ltx, _) = broadcast::channel(16);
-        let leases = lease::LeaseManager::new(lease::load_config(), ltx.clone());
+        let cfg = base
+            .storage
+            .as_ref()
+            .map_or_else(lease::load_config, |s| s.with(lease::load_config));
+        let leases = lease::LeaseManager::new(cfg, ltx.clone());
         let sessions = crate::session::SessionManager::new(std::sync::Arc::clone(&leases));
         leases.attach_sessions(std::sync::Arc::clone(&sessions));
+        // HTTP and direct JSON calls must use the same lease/session hooks.
+        base.mcp = crate::rack_mcp();
+        base.mcp.callable = device_service::mcp::SERIAL_V1;
+        base.mcp_extensions = vec![Arc::new(crate::mcp_topo::TopoTools {
+            bus: ttx.clone(),
+            leases: leases.clone(),
+            sessions: sessions.clone(),
+        })];
         TopoState {
             base,
             topo_bus: Arc::new(ttx),
@@ -255,8 +267,16 @@ async fn lease_force_delete(
 
 // ===== 远端设备与设置（原 Tauri IPC 专属，平台 Web 化补 REST 入口）=====
 
-async fn remotes_list() -> Json<Vec<ss_core::RemoteDevice>> {
-    Json(ss_server::remotes_store::load())
+async fn remotes_list(State(state): State<TopoState>) -> Json<Vec<ss_core::RemoteDevice>> {
+    Json(
+        state
+            .base
+            .storage
+            .as_ref()
+            .map_or_else(device_service::remotes_store::load, |s| {
+                device_service::remotes_store::load_at(s.root())
+            }),
+    )
 }
 
 /// 全量覆盖远端设备表（昵称校验在 store 层）：更新连接池并触发（重）连接，
@@ -265,9 +285,12 @@ async fn remotes_save(
     State(state): State<TopoState>,
     Json(body): Json<RemotesBody>,
 ) -> Result<Json<Vec<ss_core::RemoteDevice>>, ApiError> {
-    ss_server::remotes_store::save(&body.devices).map_err(bad)?;
-    state.base.devices.update_registry(&body.devices);
-    state.base.devices.start();
+    match &state.base.storage {
+        Some(s) => device_service::remotes_store::save_at(s.root(), &body.devices),
+        None => device_service::remotes_store::save(&body.devices),
+    }
+    .map_err(bad)?;
+    state.base.refresh_remotes(&body.devices);
     let _ = state.base.meta_bus.send(());
     Ok(Json(body.devices))
 }
@@ -281,7 +304,7 @@ pub struct RemotesBody {
 #[derive(Serialize)]
 pub struct SettingsView {
     #[serde(flatten)]
-    pub server: ss_server::settings::Settings,
+    pub server: crate::settings::Settings,
     pub lease: lease::LeaseConfig,
 }
 
@@ -289,13 +312,13 @@ async fn settings_get(State(state): State<TopoState>) -> Json<SettingsView> {
     // 监听参数（ws_host/ws_port）照 serial-studio 语义直读 settings.json——
     // 它就是持久真相源（启动 resolve_listen 读它；改后重启生效）
     Json(SettingsView {
-        server: ss_server::settings::load(),
+        server: crate::settings::load(),
         lease: state.leases.cfg.clone(),
     })
 }
 
 /// 提供的字段才更新（instance_id 永不覆盖）；enable_scripting 热生效（刷新
-/// AppState 缓存的原子开关）；监听参数/telnet 端口/lease.json 写盘后重启生效。
+/// ServiceState 缓存的原子开关）；监听参数/lease.json 写盘后重启生效，telnet_port 仅兼容旧配置。
 #[derive(Deserialize)]
 pub struct SettingsBody {
     ws_host: Option<String>,
@@ -310,7 +333,7 @@ async fn settings_put(
     State(state): State<TopoState>,
     Json(body): Json<SettingsBody>,
 ) -> Result<Json<SettingsView>, ApiError> {
-    let mut s = ss_server::settings::load();
+    let mut s = crate::settings::load();
     if let Some(v) = body.ws_host {
         if v.trim().is_empty() {
             return Err(bad("监听地址不能为空".to_string()));
@@ -331,12 +354,11 @@ async fn settings_put(
     }
     if let Some(v) = body.enable_scripting {
         s.enable_scripting = v;
-        state
-            .base
-            .enable_scripting
-            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
-    ss_server::settings::save(&s).map_err(bad)?;
+    crate::settings::save(&s).map_err(bad)?;
+    if let Some(v) = body.enable_scripting {
+        state.base.scripts.enable_scripting.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(cfg) = &body.lease {
         lease::save_config(cfg).map_err(bad)?;
     }
@@ -349,13 +371,13 @@ async fn settings_put(
 
 /// 成员（被测设备）展示视图：设备注册表 + 端口表实时状态。
 /// 设备已删除（注册表查无）时给占位视图——展示降级，不报错。
-pub async fn member_views(topo: &Topology, state: &AppState) -> Vec<MemberView> {
-    let rows = ss_server::list_ports_with_meta(state).await;
+pub async fn member_views(topo: &Topology, state: &device_runtime::DeviceRuntime) -> Vec<MemberView> {
+    let rows = device_runtime::list_ports_with_meta(state).await;
     topo.members
         .iter()
         .map(|m| match device::find(&m.device) {
             Some(d) => {
-                let channels = channel_views(&d, state, &rows);
+                let channels = channel_views(&d, &rows);
                 MemberView {
                     device: d.id,
                     name: d.name,
@@ -379,7 +401,7 @@ pub async fn member_views(topo: &Topology, state: &AppState) -> Vec<MemberView> 
 
 /// 设备的通道视图：串口通道在端口表精确匹配（label 带存储的波特率）；
 /// SSH 通道按 id 取端点行（present = 任一端点行可见）。
-pub fn channel_views(d: &Device, _state: &AppState, rows: &[PortView]) -> Vec<ChannelView> {
+pub fn channel_views(d: &Device, rows: &[PortView]) -> Vec<ChannelView> {
     d.channels
         .iter()
         .map(|ch| match ch {
@@ -465,14 +487,14 @@ async fn devices_delete(
 // HTTPS/Telnet）是 serial-studio 桌面壳的能力，devicerack 进程暂未接入——启用
 // 验证时走「允许 HTTP 验证」路径（配置校验允许无证书 + allow_http）。
 
-async fn access_config_get(State(state): State<TopoState>) -> Json<ss_server::access::AccessStatus> {
+async fn access_config_get(State(state): State<TopoState>) -> Json<device_service::access::AccessStatus> {
     Json(state.base.access.status())
 }
 
 async fn access_config_put(
     State(state): State<TopoState>,
-    Json(config): Json<ss_server::access::AccessConfig>,
-) -> Result<Json<ss_server::access::AccessStatus>, ApiError> {
+    Json(config): Json<device_service::access::AccessConfig>,
+) -> Result<Json<device_service::access::AccessStatus>, ApiError> {
     // 校验+应用一体；拒绝时保原配置，错误文案回前端
     state
         .base
@@ -482,11 +504,51 @@ async fn access_config_put(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))
 }
 
-async fn access_code_rotate(State(state): State<TopoState>) -> Json<ss_server::access::AccessStatus> {
+async fn access_code_rotate(State(state): State<TopoState>) -> Json<device_service::access::AccessStatus> {
     Json(state.base.access.rotate_code())
 }
 
 async fn access_sessions_revoke(State(state): State<TopoState>) -> StatusCode {
     state.base.access.revoke_all();
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_device_edits_do_not_notify() {
+    use crate::test_support::*;
+    let _guard = STORE_LOCK.lock().unwrap();
+    ensure_test_config_dir();
+    reset_stores();
+    let state = TopoState::create(make_state());
+    let mut events = state.topo_bus.subscribe();
+    let input = || {
+        Json(DeviceInput {
+            name: "test".into(),
+            model: String::new(),
+            location: String::new(),
+            channels: vec![Channel::Ssh(device::SshChannelConfig::ssh_fixture(
+                "event-test",
+            ))],
+        })
+    };
+    let fail = || crate::assets::FAIL_SECOND.with(|f| f.set(true));
+    fail();
+    assert!(devices_create(State(state.clone()), input()).await.is_err());
+    assert!(events.is_empty());
+    let (_, Json(dev)) = devices_create(State(state.clone()), input()).await.unwrap();
+    events.try_recv().unwrap();
+    fail();
+    assert!(
+        devices_update(State(state.clone()), Path(dev.id.clone()), input())
+            .await
+            .is_err()
+    );
+    fail();
+    assert!(devices_delete(State(state.clone()), Path(dev.id.clone()))
+        .await
+        .is_err());
+    assert!(events.is_empty());
+    devices_delete(State(state), Path(dev.id)).await.unwrap();
+    events.try_recv().unwrap();
 }

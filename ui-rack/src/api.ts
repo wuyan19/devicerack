@@ -1,5 +1,5 @@
 /** REST + SSE 封装。后端契约见 crates/devicerack/src/api.rs。 */
-import type { SerialConfig as SerialConfigT } from "./types";
+import { DEFAULT_SERIAL_CONFIG, type SerialConfig as SerialConfigT } from "./types";
 
 /** 被测设备（device.rs 注册表）：设备=身份，通道=接入方式（内联完整配置）。 */
 export interface SshChannel {
@@ -237,12 +237,7 @@ export function channelPortKey(ch: DeviceChannel): string {
 /** 串口通道的完整打开配置（缺省补默认——与设备编辑对话框同源）。 */
 export function channelSerialConfig(ch: SerialChannel): SerialConfigT {
   return {
-    baud_rate: 115200,
-    data_bits: "eight",
-    stop_bits: "one",
-    parity: "none",
-    flow_control: "none",
-    line_ending: "lf",
+    ...DEFAULT_SERIAL_CONFIG,
     ...ch.config,
   };
 }

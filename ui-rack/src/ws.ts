@@ -12,14 +12,7 @@ import type { SshOpenError, SshHost as SshHostT } from "./types";
 /** Open.config 线格式要求完整 SerialConfig（baud_rate 无默认值，缺字段整条
  * 消息反序列化被拒——"SSH 打不开且无反馈"的根因）。SSH 端点服务端忽略其
  * 内容，但必须带全字段。 */
-const FULL_DEFAULT_CONFIG = {
-  baud_rate: 115200,
-  data_bits: "eight",
-  stop_bits: "one",
-  parity: "none",
-  flow_control: "none",
-  line_ending: "lf",
-};
+import { DEFAULT_SERIAL_CONFIG } from "./types";
 
 function decodeDataFrame(buf: ArrayBuffer): { port: string; data: Uint8Array } {
   const bytes = new Uint8Array(buf);
@@ -254,7 +247,7 @@ export class Ws {
       this.send({
         action: "open",
         port,
-        config: { ...FULL_DEFAULT_CONFIG, ...(config ?? {}) },
+        config: { ...DEFAULT_SERIAL_CONFIG, ...(config ?? {}) },
       });
     });
     this.openInflight.set(port, p);

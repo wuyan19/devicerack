@@ -5,9 +5,9 @@
 //! 修掉它 headless 侧「default_value 恒覆盖、settings 永不生效」的小缺陷——
 //! 这里参数用 Option，显式传了才覆盖。
 //!
-//! devicerack 特有的一道工序：**定型**。共享 Settings 的默认值是 serial-studio
+//! devicerack 特有的一道工序：**定型**。兼容旧配置的 Settings 的默认值是 serial-studio
 //! 的 0.0.0.0:18700（serde default），而 devicerack 默认 18800（错开常同机并行
-//! 的 serial-studio）；create_state 的 instance_id 首启就会用底座默认创建
+//! 的 serial-studio）；rack_service 的 instance_id 首启就会用底座默认创建
 //! settings.json。两种情况须落盘 devicerack 默认定型：
 //! ① settings.json 不存在（首启）；
 //! ② 文件值恰为底座默认对 0.0.0.0:18700——devicerack 历史上监听只由 CLI 决定，
@@ -15,9 +15,9 @@
 //!    用户日后经设置页显式选 0.0.0.0:18700 会被再次定型——这是可接受的已知
 //!    边角（该组合=「与 serial-studio 同机抢同端口」，本身即误配）。
 //!
-//! **调用时序**：须在 create_state() 之前（instance_id 会以底座默认建文件）。
+//! **调用时序**：须在 rack_service() 之前（instance_id 会以底座默认建文件）。
 
-use ss_server::settings::Settings;
+use crate::settings::Settings;
 
 /// 形态默认 host：headless 沿袭 0.0.0.0（服务器惯例），桌面壳传 127.0.0.1
 /// （GUI 保守默认——服务无认证，不静默暴露局域网）。port 默认两形态同为 18800。
@@ -26,13 +26,13 @@ pub fn resolve_listen(
     port_arg: Option<u16>,
     fallback_host: &str,
 ) -> (String, u16) {
-    let file_exists = ss_server::config::config_dir()
+    let file_exists = device_service::config::config_dir()
         .map(|d| d.join("settings.json").exists())
         .unwrap_or(false);
-    let s = ss_server::settings::load();
+    let s = crate::settings::load();
     let ((host, port), stamp) = resolve_inner(host_arg, port_arg, fallback_host, s, file_exists);
     if let Some(s) = stamp {
-        if let Err(e) = ss_server::settings::save(&s) {
+        if let Err(e) = crate::settings::save(&s) {
             tracing::warn!("监听参数定型落盘失败（将沿用内存值）: {e}");
         }
     }

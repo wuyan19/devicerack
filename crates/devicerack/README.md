@@ -23,11 +23,11 @@ devicerack and Serial Studio share one core but take different views: Serial Stu
 |---|---|
 | `ss-core` | Serial engine: port lifecycle, event bus, scripting (QuickJS) |
 | `ss-device` | Device access domain: SSH session pool, remote device clients, address resolution, port views, SFTP |
-| `ss-server` | Data plane & composition root: WS/REST/MCP base, access control, macro/script libraries |
+| `device-service` | Shared adapters: WS/REST/MCP base, access control, macro/script libraries |
 | `devicerack` | Topology domain: device registry, topologies, leases, audit, device-ontology tools, platform binary |
 | `ui-rack` | Console SPA (React + React Flow) |
 
-Dependency chain `devicerack → ss-server → ss-device → ss-core`: the platform reuses the tool's entire data plane (`/ws`, `/api/ports`, `/mcp`) and layers the device/topology/lease domain on top.
+Dependency chain `devicerack → device-service → device-runtime → ss-device → ss-core`: the platform reuses shared adapters (`/ws`, `/api/ports`, `/mcp`) and layers the device/topology/lease domain on top.
 
 ## 🛠 Tech stack
 
@@ -75,12 +75,10 @@ Same premise as serial-studio: trusted intranet, no auth by default. When exposi
 ## 📁 Project layout
 
 ```
-crates/core        ss-core serial engine
-crates/device      ss-device device access domain
-crates/server      ss-server data plane & composition root
+crates/devicerack-tauri  Tauri desktop
 crates/devicerack    topology domain + platform binary (port 18800)
 ui-rack/           console SPA
-docs/              design docs (topo-hub-design.md / mcp-tools-design.md, etc.)
+docs/              screenshot-rack.png
 ```
 
 ## 📄 License

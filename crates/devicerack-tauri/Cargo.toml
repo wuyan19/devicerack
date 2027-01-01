@@ -14,7 +14,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 devicerack = { path = "../devicerack" }
-ss-server = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tauri = { version = "2", features = [] }

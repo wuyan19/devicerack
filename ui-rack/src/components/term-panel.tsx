@@ -154,6 +154,10 @@ const TermPanel = forwardRef<
         addTab(r.port, p.alias ? `${p.alias}（${p.name}）` : p.name);
       } catch (e) {
         const err = e as Error & { ssh?: SshOpenError };
+        if (err.ssh?.kind === "other") {
+          setLastError(`打开 ${p.name} 失败：${err.ssh.message}`);
+          return;
+        }
         if (err.ssh) {
           setLastError("");
           const hostId = p.name.split("::")[0];

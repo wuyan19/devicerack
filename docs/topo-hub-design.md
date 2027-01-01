@@ -1,5 +1,8 @@
 # devicerack 设计：AI 设备调试的网络设备管理平台（原名 topo-hub，2026-11-18 更名）
 
+> 下文保留早期设计。当前入口见 [阶段 5](split-phase-5.md)。DeviceRack 两个宿主均调用 `devicerack::start`，由平台组合 `device-runtime` 和 `device-service`，配置由平台自行管理。
+
+
 读者为本项目研发与评审者；评审通过后据此实施 P0/P1。布局现状评估见 [crate-layout-review.md](crate-layout-review.md)，本文不重复其论证。
 
 ## 1. 定位与边界

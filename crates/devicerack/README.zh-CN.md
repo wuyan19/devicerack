@@ -23,11 +23,11 @@
 |---|---|
 | `ss-core` | 串口引擎：端口生命周期、事件总线、脚本引擎（QuickJS） |
 | `ss-device` | 设备访问域：SSH 会话池、远端设备客户端、寻址解析、端口视图、SFTP 文件传输 |
-| `ss-server` | 数据面与组装根：WS/REST/MCP 基座、访问控制、宏与脚本库 |
+| `device-service` | 共享适配层：WS/REST/MCP 基座、访问控制、宏与脚本库 |
 | `devicerack` | 拓扑域：设备注册表、拓扑、租约、审计、设备本体论工具面、平台进程 |
 | `ui-rack` | 控制台 SPA（React + React Flow） |
 
-依赖链 `devicerack → ss-server → ss-device → ss-core`：平台复用工具的全部数据面（`/ws`、`/api/ports`、`/mcp`），在其上叠加设备/拓扑/租约域。
+依赖链 `devicerack → device-service → device-runtime → ss-device → ss-core`：平台复用共享适配层（`/ws`、`/api/ports`、`/mcp`），在其上叠加设备/拓扑/租约域。
 
 ## 🛠 技术栈
 
@@ -74,12 +74,10 @@ get_topology（选拓扑/看成员）
 ## 📁 项目结构
 
 ```
-crates/core        ss-core 串口引擎
-crates/device      ss-device 设备访问域
-crates/server      ss-server 数据面与组装根
+crates/devicerack-tauri  Tauri desktop
 crates/devicerack    拓扑域 + 平台进程（端口 18800）
 ui-rack/           控制台 SPA
-docs/              设计文档（topo-hub-design.md / mcp-tools-design.md 等）
+docs/              screenshot-rack.png
 ```
 
 ## 📄 许可证

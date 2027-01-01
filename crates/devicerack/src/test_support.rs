@@ -1,31 +1,36 @@
-//! 测试辅助（单元与集成测试共用）：AppState 组装（RealPortOpener + SSH fixture）
+//! 测试辅助（单元与集成测试共用）：ServiceState 组装（RealPortOpener + SSH fixture）
 //! 与配置目录隔离。生产代码不引用本模块。
 
 use ss_core::{EventBus, RealPortOpener, SerialManager};
-use ss_server::address::AddressResolver;
-use ss_server::device::DeviceClientManager;
-use ss_server::ssh::{SshAuthRecord, SshEndpointRecord, SshHostRecord, SshManager};
-use ss_server::AppState;
+use device_service::address::AddressResolver;
+use device_service::device::DeviceClientManager;
+use device_service::ssh::{SshAuthRecord, SshEndpointRecord, SshHostRecord, SshManager};
+use device_service::ServiceState;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// 共享 tempdir 作为配置目录（幂等 set）；store 类测试用唯一拓扑名/串行锁避让。
+/// 每个测试可执行文件独占一个临时根。旧的无参函数与生产宿主走同一入口。
+fn test_root() -> &'static device_service::config::Storage {
+    static ROOT: std::sync::OnceLock<device_service::config::Storage> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("devicerack-test-{}",uuid::Uuid::new_v4()));
+        device_service::config::Storage::open(path).unwrap()
+    })
+}
+
 pub fn ensure_test_config_dir() {
-    let dir = std::env::temp_dir().join("devicerack-test");
-    std::env::set_var("SERIAL_STUDIO_CONFIG_DIR", &dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    test_root().install_host().unwrap();
 }
 
 /// 全局 store 测试锁：device/topology/lease 三个模块的测试共享 devices.json /
 /// topologies.json（资源独占校验跨文件生效），必须全局串行；此前各模块各持
 /// 一把锁，跨模块互踩 + 失败泄漏的旧数据毒化下一轮（COM4/ssh-x1 被上个运行
-/// 的残留设备占住）。每测先清两份库。
+/// 的残留设备占住）。每测先清三份库。
 pub static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn reset_stores() {
-    let Some(dir) = ss_server::config::config_dir() else {
-        return;
-    };
+    let dir = test_root().root();
+    let _ = std::fs::remove_file(dir.join("ssh_hosts.json"));
     let _ = std::fs::remove_file(dir.join("devices.json"));
     let _ = std::fs::remove_file(dir.join("topologies.json"));
 }
@@ -80,9 +85,9 @@ pub fn ssh_with_entries() -> Arc<SshManager> {
     Arc::new(m)
 }
 
-/// 测试 AppState（照 ss-server mcp 测试的 make_state，SSH 换成有内容的 fixture，
+/// 测试 ServiceState（SSH 换成有内容的 fixture，
 /// 且 state.ssh 与 AddressResolver 共用同一实例——别名解析与 has_host 同源）。
-pub fn make_state() -> AppState {
+pub fn make_state() -> ServiceState {
     let event_bus = Arc::new(EventBus::new(16));
     let (meta_tx, _) = broadcast::channel(16);
     let (script_tx, _) = broadcast::channel(16);
@@ -102,21 +107,23 @@ pub fn make_state() -> AppState {
         Arc::new(RealPortOpener),
         addresses.key_resolver_fn(),
     ));
-    AppState {
-        manager,
-        event_bus,
-        meta_bus: Arc::new(meta_tx),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+    ServiceState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: Some(test_root().clone()),
+            manager,
+            event_bus,
+            meta_bus: Arc::new(meta_tx),
+            devices,
+            ssh,
+            addresses,
+            instance_id: "inst-topo-test".into(),
+        },
+        mcp: crate::rack_mcp(),
+        scripts: device_service::ScriptHost { script_bus: Arc::new(script_tx), ..device_service::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        devices,
-        ssh,
-        addresses,
-        instance_id: "inst-topo-test".into(),
         mcp_extensions: Vec::new(),
         access: Default::default(),
-        port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory("inst-topo-test")),
+        port_groups: Arc::new(device_service::port_groups::PortGroupsStore::memory("inst-topo-test")),
     }
 }

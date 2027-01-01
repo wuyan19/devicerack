@@ -21,8 +21,9 @@ use crate::session::{ResolvedChannel, SessionManager};
 use crate::topology::{self, LinkInput, MemberInput};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use ss_server::mcp_ext::McpExtension;
-use ss_server::AppState;
+use device_service::mcp_ext::McpExtension;
+use device_runtime::DeviceRuntime;
+use device_service::ServiceState;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -78,7 +79,7 @@ impl TopoTools {
         ok_text(lines.join("\n"))
     }
 
-    async fn get_topology(&self, args: Value, state: &AppState) -> Value {
+    async fn get_topology(&self, args: Value, state: &DeviceRuntime) -> Value {
         let topo_ref = args
             .get("topology")
             .and_then(|t| t.as_str())
@@ -187,7 +188,7 @@ impl TopoTools {
         ok_text(lines.join("\n"))
     }
 
-    async fn get_device(&self, args: Value, _state: &AppState) -> Value {
+    async fn get_device(&self, args: Value) -> Value {
         let dev_ref = arg_device(&args);
         let Some(dev_ref) = dev_ref else {
             return self.device_list().await;
@@ -221,7 +222,7 @@ impl TopoTools {
                     s.label(),
                     s.host,
                     s.port,
-                    ss_server::ssh::auth_label_of(&s.auth)
+                    device_service::ssh::auth_label_of(&s.auth)
                 ),
             });
         }
@@ -249,32 +250,30 @@ impl TopoTools {
         &self,
         args: &Value,
         principal: Option<&str>,
-        state: &AppState,
-    ) -> Result<(String, ResolvedChannel), Value> {
+        state: &DeviceRuntime,
+    ) -> Result<ResolvedChannel, Value> {
         let Some(dev) = arg_device(args) else {
             return Err(error_text(
                 "缺少参数 device（设备 id 或名称，get_device 不传参可列出全部）".into(),
             ));
         };
         let ch = arg_channel(args);
-        let rc = match self.sessions.io_gate(principal, &dev, ch.as_deref()) {
+        let mut rc = match self.sessions.io_gate(principal, &dev, ch.as_deref()) {
             Ok(rc) => rc,
             Err(e) => return Err(error_text(e)),
         };
-        let Some(token) = principal else {
-            return Err(error_text("须会话标识（initialize 取 token）".into()));
-        };
+        rc.port_key = state.manager.canon_key(&rc.port_key);
         if let Err(e) = self
             .sessions
-            .open(token, &rc.port_key, rc.config.clone(), state)
+            .open(&rc.lease_id, &rc.port_key, rc.config.clone(), state)
             .await
         {
             return Err(error_text(e));
         }
-        Ok((token.to_string(), rc))
+        Ok(rc)
     }
 
-    async fn exec_command(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
+    async fn exec_command(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
         let Some(command) = args
             .get("command")
             .and_then(|c| c.as_str())
@@ -282,7 +281,7 @@ impl TopoTools {
         else {
             return error_text("缺少参数 command（要执行的命令）".into());
         };
-        let (token, rc) = match self.io_prepare(&args, principal, state).await {
+        let rc = match self.io_prepare(&args, principal, state).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -295,7 +294,7 @@ impl TopoTools {
         let (out, cursor, truncated, timed_out) = match self
             .sessions
             .send_and_collect(
-                &token,
+                &rc.lease_id,
                 &rc.port_key,
                 command,
                 true,
@@ -321,8 +320,8 @@ impl TopoTools {
         ok_text(s)
     }
 
-    async fn open_session(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
-        let (_, rc) = match self.io_prepare(&args, principal, state).await {
+    async fn open_session(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
+        let rc = match self.io_prepare(&args, principal, state).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -333,11 +332,11 @@ impl TopoTools {
         ))
     }
 
-    async fn send_input(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
+    async fn send_input(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
         let Some(data) = args.get("data").and_then(|d| d.as_str()) else {
             return error_text("缺少参数 data（要发送的数据）".into());
         };
-        let (token, rc) = match self.io_prepare(&args, principal, state).await {
+        let rc = match self.io_prepare(&args, principal, state).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -354,7 +353,7 @@ impl TopoTools {
         let (out, cursor, truncated, timed_out) = match self
             .sessions
             .send_and_collect(
-                &token,
+                &rc.lease_id,
                 &rc.port_key,
                 data,
                 append_newline,
@@ -384,7 +383,7 @@ impl TopoTools {
         ok_text(s)
     }
 
-    async fn read_output(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
+    async fn read_output(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
         let Some(token) = principal.map(str::to_string) else {
             return error_text("须会话标识（initialize 取 token）".into());
         };
@@ -393,10 +392,11 @@ impl TopoTools {
         };
         let ch = arg_channel(&args);
         // 读不破坏：仅解析通道寻址（会话须已由 open_session/exec_command 建立）
-        let rc = match SessionManager::resolve(&dev, ch.as_deref()) {
+        let mut rc = match self.sessions.io_gate(Some(&token), &dev, ch.as_deref()) {
             Ok(rc) => rc,
             Err(e) => return error_text(e),
         };
+        rc.port_key = state.manager.canon_key(&rc.port_key);
         // since：字符串或数字 JSON 形态皆可（cursor 本是数）
         let since = match args.get("since") {
             None => None,
@@ -420,7 +420,14 @@ impl TopoTools {
             .unwrap_or(64 * 1024) as usize;
         let (data, cursor, dropped, truncated) = match self
             .sessions
-            .read_since(&token, &rc.port_key, since, timeout_ms, max_bytes, state)
+            .read_since(
+                &rc.lease_id,
+                &rc.port_key,
+                since,
+                timeout_ms,
+                max_bytes,
+                state,
+            )
             .await
         {
             Ok(v) => v,
@@ -440,7 +447,7 @@ impl TopoTools {
         ok_text(s)
     }
 
-    async fn close_session(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
+    async fn close_session(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
         let Some(token) = principal.map(str::to_string) else {
             return error_text("须会话标识（initialize 取 token）".into());
         };
@@ -448,11 +455,12 @@ impl TopoTools {
             return error_text("缺少参数 device（会话的设备寻址）".into());
         };
         let ch = arg_channel(&args);
-        let rc = match SessionManager::resolve(&dev, ch.as_deref()) {
+        let mut rc = match self.sessions.io_gate(Some(&token), &dev, ch.as_deref()) {
             Ok(rc) => rc,
             Err(e) => return error_text(e),
         };
-        match self.sessions.close(&token, &rc.port_key, state).await {
+        rc.port_key = state.manager.canon_key(&rc.port_key);
+        match self.sessions.close(&rc.lease_id, &rc.port_key, state).await {
             Ok(true) => ok_text(format!("已关闭会话（通道 {}）", rc.label)),
             Ok(false) => ok_text(format!("会话已不在（通道 {}）", rc.label)),
             Err(e) => error_text(e),
@@ -552,7 +560,7 @@ impl TopoTools {
         }
     }
 
-    async fn release_lease(&self, args: Value, principal: Option<&str>, state: &AppState) -> Value {
+    async fn release_lease(&self, args: Value, principal: Option<&str>, state: &DeviceRuntime) -> Value {
         let Some(id) = args.get("lease_id").and_then(|v| v.as_str()) else {
             return error_text("缺少参数 lease_id".into());
         };
@@ -562,10 +570,7 @@ impl TopoTools {
         match self.leases.release(id, token) {
             Ok(l) => {
                 // 联动收回该会话在租约设备上的 I/O 会话连接与影子缓冲
-                let closed = self
-                    .leases
-                    .reclaim_sessions(token, &l.grants_ids(), state)
-                    .await;
+                let closed = self.leases.reclaim_sessions(&l.id, state).await;
                 let mut s = format!("已释放租约 {}（{}）。", l.id, l.label);
                 if !closed.is_empty() {
                     s.push_str(&format!("顺带关闭其 I/O 通道连接: {}", closed.join("、")));
@@ -664,7 +669,7 @@ impl TopoTools {
         }
     }
 
-    async fn device_create(&self, args: Value, state: &AppState) -> Value {
+    async fn device_create(&self, args: Value, state: &DeviceRuntime) -> Value {
         let Ok(a) = serde_json::from_value::<DeviceArgs>(args) else {
             return error_text("参数解析失败：需要 name（必填）、model?/location?、channels: [{type:serial,port,config?}|{type:ssh,host,port?,username,nickname?,auth}]".into());
         };
@@ -682,7 +687,7 @@ impl TopoTools {
         }
     }
 
-    async fn device_update(&self, args: Value, state: &AppState) -> Value {
+    async fn device_update(&self, args: Value, state: &DeviceRuntime) -> Value {
         let Some(dev_ref) = args
             .get("device")
             .and_then(|t| t.as_str())
@@ -705,7 +710,7 @@ impl TopoTools {
         }
     }
 
-    async fn device_delete(&self, args: Value, state: &AppState) -> Value {
+    async fn device_delete(&self, args: Value, state: &DeviceRuntime) -> Value {
         let Some(dev_ref) = args.get("device").and_then(|t| t.as_str()) else {
             return error_text("缺少参数 device（设备 id 或名称）".into());
         };
@@ -723,7 +728,7 @@ impl TopoTools {
 
     /// 写闸拦截目标端口的解析：port 参数 canon；缺省且恰好一个已开端口时用它；
     /// 解析不出（无参且零/多端口）→ None → 放行（工具自身会报错，闸不越位）。
-    async fn gate_target_port(args: &Value, state: &AppState) -> Option<String> {
+    async fn gate_target_port(args: &Value, state: &DeviceRuntime) -> Option<String> {
         if let Some(p) = args.get("port").and_then(|v| v.as_str()) {
             return Some(state.manager.canon_key(p));
         }
@@ -808,10 +813,51 @@ fn channel_schema() -> Value {
 
 impl McpExtension for TopoTools {
     fn session_ended(&self, token: &str) {
-        self.sessions.forget_token(token);
         for lease in self.leases.of_token(token) {
             let _ = self.leases.release(&lease.id, token);
         }
+    }
+
+    fn open_port<'a>(
+        &'a self,
+        token: &str,
+        port: &'a str,
+        config: ss_core::SerialConfig,
+        state: &'a ServiceState,
+    ) -> Option<device_service::mcp_ext::PortFuture<'a, ss_core::AcquireResult>> {
+        if !self.leases.gate_enabled() {
+            return None;
+        }
+        let id = self.leases.port_lease(token, port);
+        Some(Box::pin(async move {
+            self.sessions.open(&id?, port, config, state).await
+        }))
+    }
+
+    fn close_port<'a>(
+        &'a self,
+        token: &str,
+        port: &'a str,
+        state: &'a ServiceState,
+    ) -> Option<device_service::mcp_ext::PortFuture<'a, bool>> {
+        if !self.leases.gate_enabled() {
+            return None;
+        }
+        let id = self.leases.port_lease(token, port);
+        Some(Box::pin(async move {
+            self.sessions.close(&id?, port, state).await
+        }))
+    }
+
+    fn finish_session<'a>(
+        &'a self,
+        token: &'a str,
+        state: &'a ServiceState,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.session_ended(token);
+            self.leases.sweep(state).await;
+        })
     }
 
     /// 分叉声明：内置 serial_*/port_* 不进 tools/list（tools/call 照常分发）。
@@ -1145,13 +1191,13 @@ impl McpExtension for TopoTools {
         name: &'a str,
         args: Value,
         principal: Option<&'a str>,
-        state: &'a AppState,
+        state: &'a ServiceState,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>> {
         Box::pin(async move {
             match name {
                 // 发现
                 "get_topology" => Some(self.get_topology(args, state).await),
-                "get_device" => Some(self.get_device(args, state).await),
+                "get_device" => Some(self.get_device(args).await),
                 "list_my_leases" => Some(self.list_my_leases(principal).await),
                 // 租约
                 "acquire_lease" => Some(self.acquire_lease(args, principal).await),
@@ -1181,7 +1227,7 @@ impl McpExtension for TopoTools {
         _name: &'a str,
         args: Value,
         principal: Option<&'a str>,
-        state: &'a AppState,
+        state: &'a ServiceState,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>> {
         Box::pin(async move {
             if !self.leases.gate_enabled() {
@@ -1201,14 +1247,34 @@ impl McpExtension for TopoTools {
     fn script_gate(
         &self,
         principal: Option<&str>,
-        _state: &AppState,
+        state: &ServiceState,
     ) -> Option<ss_core::WriteGateFn> {
         if !self.leases.gate_enabled() {
             return None;
         }
         // gate 需要 'static 闭包（脚本线程 Send）——把 token clone 进去
-        let token = principal?.to_string();
+        let token = principal.unwrap_or_default().to_string();
         let leases = Arc::clone(&self.leases);
-        Some(Arc::new(move |port: &str| leases.gate(Some(&token), port)))
+        let grants = leases.of_token(&token);
+        let storage = state.storage.clone();
+        Some(Arc::new(move |port: &str| {
+            // Serial writers and QuickJS run outside the HTTP task-local scope.
+            let check = || {
+                let owner = device::device_of_port(port);
+                let grant = owner.as_ref().and_then(|owner| grants.iter()
+                    .find(|l| l.grants.iter().any(|g| g.device == owner.id)));
+                if grant.is_some_and(|l| leases.active(&l.id)) {
+                    return Ok(());
+                }
+                let reason = if owner.is_none() { "端口未归属设备" } else { "未持有效租约" };
+                crate::audit::log(crate::audit::EV_WRITE_DENIED, Some(&token), "session",
+                    grant.map(|l| l.id.as_str()), &[port.to_owned()], reason);
+                Err(reason.to_owned())
+            };
+            match &storage {
+                Some(root) => root.with(check),
+                None => check(),
+            }
+        }))
     }
 }

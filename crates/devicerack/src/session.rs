@@ -1,7 +1,7 @@
 //! 设备通道会话管理（I/O 工具面的引擎胶水层）。
 //!
 //! 设备本体论寻址（设备+通道 → 端口键）落到 manager 端口持有上：open 即
-//! manager.acquire（挂 token 的 MCP 会话，与强释放收口同机制），I/O 走
+//! manager.acquire（使用租约通道专属持有者，与强释放收口同机制），I/O 走
 //! manager.send + 破坏性 drain，**同时把读到的字节 append 进会话影子缓冲**——
 //! agent 侧读是非破坏游标读（读后可再读），缓冲滚动丢弃用 dropped 诚实标注。
 //!
@@ -9,13 +9,13 @@
 //! 无租约报错引导 acquire_lease。租约释放/到期连带收会话连接（按持有者
 //! release，与 lease.rs 强释放同机制）。
 //!
-//! 连接复用：会话按 (token, 端口键) 唯一——同一 agent 对同一通道的 exec_command
+//! 连接复用：会话按 (租约 ID, 端口键) 唯一——同一 agent 对同一通道的 exec_command
 //! 与 open_session 共用一条连接、一个影子缓冲（串口单线天然满足；console
 //! 状态由调用序列自然保持）。SSH 亦复用同条 PTY（同租约单写者，无并发竞争）。
 
 use crate::device::{self, Channel};
 use crate::lease::LeaseManager;
-use ss_server::AppState;
+use device_runtime::DeviceRuntime;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -52,23 +52,26 @@ impl Shadow {
     }
 }
 
-/// (token, 端口键) → 影子缓冲。连接本体是 manager 的端口持有，这里只挂读侧状态。
+/// (租约 ID, 端口键) → 影子缓冲。连接本体是 manager 的端口持有，这里只挂读侧状态。
 #[derive(Default)]
 struct DeviceSession {
+    sid: Option<ss_core::SessionId>,
+    device: String,
     shadow: Shadow,
 }
 
-/// MCP 设备会话注册表（进程级：会话是 MCP 层概念，与 mcp.rs 的 MCP_SESSIONS
-/// 同生命周期理由）。
+/// 每个 DR 宿主独立持有的租约通道注册表。
 pub struct SessionManager {
     leases: Arc<LeaseManager>,
-    /// Arc<Mutex>：随 TopoState Clone（State 提取器要求），注册表本体进程唯一。
-    sessions: Arc<Mutex<HashMap<(String, String), DeviceSession>>>,
+    locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// 每个租约与规范端口组合仅持有一个独立 SessionId。
+    sessions: Mutex<HashMap<(String, String), DeviceSession>>,
 }
 
 /// 通道解析结果：端口键 + 打开配置 + 展示标签。
 #[derive(Debug)]
 pub struct ResolvedChannel {
+    pub(crate) lease_id: String,
     pub port_key: String,
     pub serial: bool,
     pub config: ss_core::SerialConfig,
@@ -79,7 +82,8 @@ impl SessionManager {
     pub fn new(leases: Arc<LeaseManager>) -> Arc<Self> {
         Arc::new(Self {
             leases,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            locks: Default::default(),
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -136,6 +140,7 @@ impl SessionManager {
         };
         match ch {
             Channel::Serial { port, config } => Ok(ResolvedChannel {
+                lease_id: String::new(),
                 port_key: port.clone(),
                 serial: true,
                 config: config.clone(),
@@ -143,6 +148,7 @@ impl SessionManager {
             }),
             Channel::Ssh(s) => Ok(ResolvedChannel {
                 // SSH 端点键 = 凭据 id::shell（P2.6 定型）
+                lease_id: String::new(),
                 port_key: format!("{}::shell", s.id),
                 serial: false,
                 config: ss_core::SerialConfig::default(),
@@ -172,10 +178,10 @@ impl SessionManager {
         };
         // 租约即写权（语义同 lease.rs gate，按设备直接判定，省端口键中转）
         let leases = self.leases.list();
-        if !leases
+        let Some(lease) = leases
             .iter()
-            .any(|l| l.token == token && l.grants.iter().any(|g| g.device == dev.id))
-        {
+            .find(|l| l.token == token && l.grants.iter().any(|g| g.device == dev.id))
+        else {
             let holder = self.leases.lease_of_device(&dev.id);
             let holder_info = match &holder {
                 Some(l) => format!("当前持有: {}（至 {}）", l.label, l.expires_at),
@@ -185,47 +191,130 @@ impl SessionManager {
                 "未持设备「{}」的租约（{holder_info}）。先 acquire_lease（topology 或 devices 指定范围）",
                 dev.name
             ));
-        }
-        Self::resolve(device_ref, channel)
+        };
+        let mut rc = Self::resolve(&dev.id, channel)?;
+        rc.lease_id = lease.id.clone();
+        Ok(rc)
     }
 
-    /// 取（或建）会话：端口持有经 manager（已开则附加 = 连接复用），影子缓冲
-    /// 按 (token, port_key) 粘住——重开同键不清零，游标跨 I/O 稳定。
-    pub async fn open(
+    fn owner(manager: &ss_core::SerialManager, port: &str) -> Option<String> {
+        device::load()
+            .into_iter()
+            .find(|dev| {
+                dev.channels.iter().any(|ch| match ch {
+                    Channel::Serial { port: raw, .. } => manager.canon_key(raw) == port,
+                    Channel::Ssh(_) => ch.covers(port),
+                })
+            })
+            .map(|dev| dev.id)
+    }
+
+    fn gate(&self, lease_id: &str) -> ss_core::WriteGateFn {
+        let leases = self.leases.clone();
+        let id = lease_id.to_owned();
+        Arc::new(move |_| {
+            if leases.active(&id) {
+                Ok(())
+            } else {
+                Err("租约已失效".into())
+            }
+        })
+    }
+
+    // 打开与回收仅按租约串行。登记意图先于 await，取消后仍能找回专属持有者。
+    async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            locks.retain(|_, v| v.strong_count() > 0);
+            let slot = locks.entry(id.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    pub(crate) async fn open(
         &self,
-        token: &str,
-        port_key: &str,
+        id: &str,
+        port: &str,
         config: ss_core::SerialConfig,
-        state: &AppState,
-    ) -> Result<(), String> {
-        let sid = ss_server::mcp::session_for(token);
-        state
+        state: &DeviceRuntime,
+    ) -> Result<ss_core::AcquireResult, String> {
+        let _lock = self.lock(id).await;
+        let owner = Self::owner(&state.manager, port).ok_or("端口未归属设备")?;
+        if !self
+            .leases
+            .lease_of_device(&owner)
+            .is_some_and(|l| l.id == id)
+        {
+            return Err("租约已失效".into());
+        }
+        let key = (id.to_owned(), port.to_owned());
+        let sid = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.entry(key).or_default();
+            if session.sid.is_some() && session.device != owner {
+                return Err("通道已改属其他设备，请先关闭会话".into());
+            }
+            session.device = owner.clone();
+            *session.sid.get_or_insert_with(ss_core::SessionId::next)
+        };
+        let result = state
             .manager
-            .acquire(port_key.to_string(), config, sid)
-            .await
-            .map_err(|e| format!("打开通道失败: {e}"))?;
-        let mut g = self.sessions.lock().expect("session lock poisoned");
-        g.entry((token.to_string(), port_key.to_string()))
-            .or_default();
-        Ok(())
+            .acquire_canonical(port.to_owned(), config, sid)
+            .await;
+        if result.is_err()
+            || Self::owner(&state.manager, port).as_ref() != Some(&owner)
+            || !self.leases.active(id)
+        {
+            self.release_locked(id, port, state).await?;
+            if result.is_ok() {
+                return Err("租约已失效".into());
+            }
+        }
+        result.map_err(|e| format!("打开通道失败: {e}"))
     }
 
     /// 发送 + 等待响应（一次调用拿结果）。读到的字节进影子缓冲。
     /// 返回 (新增输出, 新游标, 截断标志, 超时标志)。
-    pub async fn send_and_collect(
+    pub(crate) async fn send_and_collect(
         &self,
-        token: &str,
+        lease_id: &str,
         port_key: &str,
         data: &str,
         append_newline: bool,
         wait_ms: u64,
         idle_ms: u64,
         max_bytes: usize,
-        state: &AppState,
+        state: &DeviceRuntime,
     ) -> Result<(String, usize, bool, bool), String> {
+        let active = self.gate(lease_id);
+        let manager = Arc::clone(&state.manager);
+        let owner = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&(lease_id.into(), port_key.into()))
+            .map(|s| s.device.clone())
+            .ok_or("会话已结束")?;
+        let storage = state.storage.clone();
+        let gate: ss_core::WriteGateFn = Arc::new(move |port| {
+            let read = || Self::owner(&manager, port);
+            let current = match &storage {
+                Some(root) => root.with(read),
+                None => read(),
+            };
+            if current.as_ref() != Some(&owner) {
+                return Err("通道归属已变化".into());
+            }
+            active(port)
+        });
         let n = state
             .manager
-            .send(port_key, data, "text", append_newline)
+            .send_guarded_canonical(port_key, data, "text", append_newline, Some(gate))
             .await
             .map_err(|e| format!("发送失败: {e}"))?;
         if n == 0 {
@@ -234,18 +323,21 @@ impl SessionManager {
         if wait_ms == 0 {
             return Ok((
                 String::new(),
-                self.shadow_len(token, port_key),
+                self.shadow_len(lease_id, port_key),
                 false,
                 false,
             ));
         }
         let bytes = state
             .manager
-            .drain_buffer_quiet(port_key, wait_ms, idle_ms.max(50))
+            .drain_guarded_canonical(port_key, wait_ms, idle_ms.max(50), self.gate(lease_id))
             .await
             .map_err(|e| format!("读取失败: {e}"))?;
-        self.append_shadow(token, port_key, &bytes);
-        let cursor = self.shadow_len(token, port_key);
+        if !self.leases.active(lease_id) {
+            return Err("租约已失效".into());
+        }
+        self.append_shadow(lease_id, port_key, &bytes);
+        let cursor = self.shadow_len(lease_id, port_key);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let timed_out = bytes.is_empty();
         let (out, truncated) = truncate_chars(&text, max_bytes);
@@ -256,14 +348,14 @@ impl SessionManager {
     /// 返回 (数据, 新游标, 缺口字节数, 截断标志)。timeout_ms=0 立即返回。
     /// 等待轮询顺带把端口 rx_buffer 非阻塞 drain 进影子缓冲——wait_ms=0 的
     /// fire-and-forget 发送（send_input wait_ms=0）的设备响应靠这里入影。
-    pub async fn read_since(
+    pub(crate) async fn read_since(
         &self,
-        token: &str,
+        lease_id: &str,
         port_key: &str,
         since: Option<usize>,
         timeout_ms: u64,
         max_bytes: usize,
-        state: &AppState,
+        state: &DeviceRuntime,
     ) -> Result<(String, usize, usize, bool), String> {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.min(120_000));
@@ -272,7 +364,7 @@ impl SessionManager {
             Some(_) => 0usize,
             None => {
                 let g = self.sessions.lock().expect("session lock poisoned");
-                g.get(&(token.to_string(), port_key.to_string()))
+                g.get(&(lease_id.to_string(), port_key.to_string()))
                     .map(|s| s.shadow.written)
                     .ok_or_else(|| {
                         "会话不存在（先 exec_command / open_session 建立通道）".to_string()
@@ -282,7 +374,7 @@ impl SessionManager {
         loop {
             let snap = {
                 let g = self.sessions.lock().expect("session lock poisoned");
-                let Some(s) = g.get(&(token.to_string(), port_key.to_string())) else {
+                let Some(s) = g.get(&(lease_id.to_string(), port_key.to_string())) else {
                     return Err("会话不存在（先 exec_command / open_session 建立通道）".into());
                 };
                 let sh = &s.shadow;
@@ -348,99 +440,77 @@ impl SessionManager {
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             // 顺带收割端口 rx_buffer（非阻塞 drain 进影子缓冲）——覆盖
             // send_input(wait_ms=0) 后设备迟到的响应/异步 debug 输出
-            if let Ok(bytes) = state.manager.drain_buffer_quiet(port_key, 0, 0).await {
+            if let Ok(bytes) = state
+                .manager
+                .drain_guarded_canonical(port_key, 0, 0, self.gate(lease_id))
+                .await
+            {
                 if !bytes.is_empty() {
-                    self.append_shadow(token, port_key, &bytes);
+                    self.append_shadow(lease_id, port_key, &bytes);
                 }
             }
         }
     }
 
-    /// 关闭会话：释放端口持有（末位持有者才真正关物理连接）+ 移除影子缓冲。
-    pub async fn close(
+    async fn release_locked(&self, id: &str, port: &str, state: &DeviceRuntime) -> Result<bool, String> {
+        let key = (id.to_owned(), port.to_owned());
+        let sid = self.sessions.lock().unwrap().get(&key).and_then(|s| s.sid);
+        if let Some(sid) = sid {
+            match state.manager.release_canonical(port, sid).await {
+                Ok(_) | Err(ss_core::SerialError::NotOpen(_)) => (),
+                Err(e) => return Err(format!("关闭失败: {e}")),
+            }
+        }
+        Ok(self.sessions.lock().unwrap().remove(&key).is_some())
+    }
+
+    pub(crate) async fn close(
         &self,
-        token: &str,
-        port_key: &str,
-        state: &AppState,
+        id: &str,
+        port: &str,
+        state: &DeviceRuntime,
     ) -> Result<bool, String> {
-        {
-            let mut g = self.sessions.lock().expect("session lock poisoned");
-            g.remove(&(token.to_string(), port_key.to_string()));
-        }
-        let Some(sid) = ss_server::mcp::mcp_session_of(token) else {
-            return Ok(false);
-        };
-        state
-            .manager
-            .release(port_key, sid)
-            .await
-            .map(|_| true)
-            .map_err(|e| format!("关闭失败: {e}"))
+        let _lock = self.lock(id).await;
+        self.release_locked(id, port, state).await
     }
 
-    /// 租约释放/到期联动：收回该 token 在指定设备集上的会话连接与影子缓冲。
-    /// （release/sweep/force 路径调用；与 lease.rs 强释放收口同机制。）
-    pub async fn reclaim_for_devices(
+    pub(crate) async fn reclaim(
         &self,
-        token: &str,
-        device_ids: &[String],
-        state: &AppState,
-    ) -> Vec<String> {
-        let mut targets: Vec<String> = Vec::new();
-        let mut missing = false;
-        for id in device_ids {
-            match device::find(id) {
-                Some(dev) => {
-                    for ch in &dev.channels {
-                        match ch {
-                            Channel::Serial { port, .. } => targets.push(port.clone()),
-                            Channel::Ssh(s) => targets.push(format!("{}::shell", s.id)),
-                        }
-                    }
-                }
-                None => missing = true,
-            }
-        }
-        // 设备已删除（grant 指向幽灵设备）→ 通道反查失效。兜底：该 token 的
-        // 全部会话一并收回（租约本来就只授权这些设备，宁可多收不漏收）。
-        if missing {
-            let keys: Vec<String> = {
-                let g = self.sessions.lock().expect("session lock poisoned");
-                g.keys()
-                    .filter(|(t, _)| t == token)
-                    .map(|(_, p)| p.clone())
-                    .collect()
-            };
-            targets.extend(keys);
-        }
-        let mut closed = Vec::new();
-        for port in targets {
-            match self.close(token, &port, state).await {
-                Ok(true) => closed.push(port),
-                _ => {}
-            }
-        }
-        closed
-    }
-
-    pub(crate) fn forget_token(&self, token: &str) {
-        self.sessions
+        id: &str,
+        state: &DeviceRuntime,
+        closed: &mut Vec<String>,
+    ) -> bool {
+        let _lock = self.lock(id).await;
+        let ports: Vec<_> = self
+            .sessions
             .lock()
-            .expect("session lock poisoned")
-            .retain(|(owner, _), _| owner != token);
+            .unwrap()
+            .keys()
+            .filter(|(owner, _)| owner == id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let mut done = true;
+        for port in ports {
+            match self.release_locked(id, &port, state).await {
+                Ok(true) => closed.push(port),
+                Ok(false) => (),
+                Err(_) => done = false,
+            }
+        }
+        done
     }
 
-    fn append_shadow(&self, token: &str, port_key: &str, bytes: &[u8]) {
+    fn append_shadow(&self, lease_id: &str, port_key: &str, bytes: &[u8]) {
         let mut g = self.sessions.lock().expect("session lock poisoned");
-        g.entry((token.to_string(), port_key.to_string()))
-            .or_default()
-            .shadow
-            .append(bytes);
+        let key = (lease_id.to_owned(), port_key.to_owned());
+        if let Some(s) = g.get_mut(&key) {
+            s.shadow.append(bytes);
+        }
     }
 
-    fn shadow_len(&self, token: &str, port_key: &str) -> usize {
+    fn shadow_len(&self, lease_id: &str, port_key: &str) -> usize {
         let g = self.sessions.lock().expect("session lock poisoned");
-        g.get(&(token.to_string(), port_key.to_string()))
+        g.get(&(lease_id.to_string(), port_key.to_string()))
             .map(|s| s.shadow.written)
             .unwrap_or(0)
     }
@@ -609,6 +679,11 @@ mod tests {
         let leases = LeaseManager::new(LeaseConfig::default(), tx);
         let sm = SessionManager::new(leases);
         // 直接注入影子缓冲（绕过 open——open 需要真实端口）
+        sm.sessions
+            .lock()
+            .unwrap()
+            .entry(("tok".into(), "PORT".into()))
+            .or_default();
         sm.append_shadow("tok", "PORT", b"first\n");
         let (data, cursor, dropped, truncated) = sm
             .read_since("tok", "PORT", Some(0), 0, 1024, &state)
@@ -665,6 +740,11 @@ mod tests {
                 let (tx, _) = tokio::sync::broadcast::channel(16);
                 SessionManager::new(LeaseManager::new(LeaseConfig::default(), tx))
             };
+            sm2.sessions
+                .lock()
+                .unwrap()
+                .entry(("tok2".into(), "PORT".into()))
+                .or_default();
             sm2.append_shadow("tok2", "PORT", "历史输出".as_bytes());
             let t0 = std::time::Instant::now();
             let (data, _, _, _) = sm2
@@ -697,3 +777,6 @@ mod tests {
             .contains("会话不存在"));
     }
 }
+
+#[cfg(test)]
+mod ownership;

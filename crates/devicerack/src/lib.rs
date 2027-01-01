@@ -1,10 +1,13 @@
 //! devicerack：AI 设备调试的拓扑管理平台。
 //!
-//! 组合形态（设计文档 §2 P0）：复用 ss-server 的共享运行时与基础路由
+//! 组合形态（设计文档 §2 P0）：复用 device-service 的共享运行时与基础路由
 //! （/ws、/api/ports、/mcp），叠加拓扑域（REST + SSE + MCP 工具集），
 //! 自嵌 ui-rack 控制台 SPA。不依赖 tauri-app。
 
 pub mod api;
+mod assets;
+mod startup;
+pub use startup::{start, RackHost};
 pub mod audit;
 pub mod device;
 pub mod events;
@@ -12,10 +15,22 @@ pub mod lease;
 pub mod listen;
 pub mod mcp_topo;
 pub mod session;
+pub mod settings;
 pub mod test_support;
 pub mod topology;
 
 pub use api::TopoState;
+
+// Frozen from SS 0.26.2 (fcd1f3b), skills/serial-studio-script/SKILL.md and mcp.rs.
+// DR retains the original wire version and hidden compatibility calls.
+fn rack_mcp() -> device_service::mcp::Registration {
+    device_service::mcp::Registration::new(
+        "devicerack",
+        "0.26.2",
+        include_str!("usage.md"),
+        include_str!("script-guide.md"),
+    )
+}
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -29,7 +44,7 @@ use rust_embed::RustEmbed;
 #[folder = "../../ui-rack/dist"]
 struct WebAsset;
 
-/// 静态资源 + SPA 回退（同 ss-server 模式）。
+/// 静态资源 + SPA 回退（DR 控制台）。
 async fn serve_web(req: Request) -> Response {
     let path = req.uri().path().trim_start_matches('/');
     if !path.is_empty() {
@@ -53,16 +68,17 @@ fn asset_response(path: &str, file: rust_embed::EmbeddedFile) -> Response {
     res
 }
 
-/// 组装完整路由：ss-server 基础路由（/mcp 已注入拓扑+租约工具扩展与写闸）
+/// 组装完整路由：device-service 基础路由（/mcp 已注入拓扑+租约工具扩展与写闸）
 /// + 拓扑/租约 REST + SSE + 自嵌 SPA fallback。
 pub fn create_router(state: TopoState) -> Router {
-    let mut base = state.base.clone();
-    base.mcp_extensions = vec![std::sync::Arc::new(mcp_topo::TopoTools {
-        bus: (*state.topo_bus).clone(),
-        leases: std::sync::Arc::clone(&state.leases),
-        sessions: std::sync::Arc::clone(&state.sessions),
-    })];
-    ss_server::base_router(base)
-        .merge(api::routes().with_state(state))
+    device_service::base_router(state.base.clone())
+        .merge(
+            api::routes()
+                .layer(axum::middleware::from_fn_with_state(
+                    state.base.storage.clone(),
+                    device_service::storage_layer,
+                ))
+                .with_state(state),
+        )
         .fallback(serve_web)
 }

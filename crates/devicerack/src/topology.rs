@@ -2,9 +2,9 @@
 //! 的一等实体，见 device.rs；成员不再直接引用端口/SSH 键，连线维度同为设备）。
 //! 存储照 remotes_store 模式：进程内锁串行化 fs、损坏文件回退空、全量读写。
 
+use crate::assets::{self, LOCK};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TopologyMember {
@@ -75,15 +75,13 @@ pub struct LinkInput {
 
 // ===== 存储 =====
 
-static LOCK: Mutex<()> = Mutex::new(());
-
 fn file_at(dir: &Path) -> PathBuf {
     dir.join("topologies.json")
 }
 
 fn write_locked(p: &Path, list: &[Topology]) -> Result<(), String> {
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(p, json).map_err(|e| format!("写入 {:?} 失败: {}", p, e))?;
+    assets::replace(p, json.as_bytes())?;
     Ok(())
 }
 
@@ -106,45 +104,22 @@ fn validate_names(list: &[Topology]) -> Result<(), String> {
 /// 迁移：每个旧键包装成一台设备（串口端点键→串口通道、SSH 键→SSH 通道，
 /// `local`/无法识别的跳过），迁完重写 topologies.json 与 devices.json。
 pub fn load() -> Vec<Topology> {
-    let _g = LOCK.lock().expect("topology store lock poisoned");
-    let Some(dir) = ss_server::config::config_dir() else {
-        return Vec::new();
-    };
-    let path = file_at(&dir);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    // 新形态解析失败且原文含旧成员标记 → 走迁移
-    match serde_json::from_str::<Vec<Topology>>(&raw) {
-        Ok(list) => list,
-        Err(_) => {
-            let (migrated, devices, changed) = migrate_legacy(&raw);
-            if changed {
-                let _ = write_locked(&path, &migrated);
-                // 设备表与拓扑表共用 device store 的锁——此处已持 topology 锁，
-                // device::save 内部锁不同 Mutex，无死锁（两锁无嵌套反向获取）。
-                let mut all = crate::device::load();
-                for d in devices {
-                    if !all.iter().any(|x| x.name == d.name) {
-                        all.push(d);
-                    }
-                }
-                let dev_path = dir.join("devices.json");
-                let _ = std::fs::write(
-                    &dev_path,
-                    serde_json::to_string_pretty(&all).unwrap_or_default(),
-                );
-                tracing::info!("旧拓扑成员已迁移为设备引用（{} 台设备包装）", all.len());
-            }
-            migrated
-        }
-    }
+    let _g = LOCK.lock().unwrap();
+    assets::open()
+        .and_then(|dir| load_locked(&dir))
+        .unwrap_or_else(|e| {
+            tracing::error!("拓扑加载失败: {e}");
+            Vec::new()
+        })
 }
 
-/// 旧文件 → (新拓扑表, 新建设备表, 是否有变化)。命名尽力而为：
-/// SSH 键查凭据库取标签；串口键用端口名；`local` 与未知键跳过该成员。
-fn migrate_legacy(raw: &str) -> (Vec<Topology>, Vec<crate::device::Device>, bool) {
+pub(crate) fn load_locked(dir: &Path) -> Result<Vec<Topology>, String> {
+    let Some(raw) = assets::read(&file_at(dir))? else {
+        return Ok(Vec::new());
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<Topology>>(&raw) {
+        return Ok(list);
+    }
     #[derive(Deserialize)]
     struct LegacyMember {
         kind: String,
@@ -163,11 +138,11 @@ fn migrate_legacy(raw: &str) -> (Vec<Topology>, Vec<crate::device::Device>, bool
         created_at: String,
         updated_at: String,
     }
-    let Ok(legacy) = serde_json::from_str::<Vec<LegacyTopology>>(raw) else {
-        return (Vec::new(), Vec::new(), false);
+    let Ok(legacy) = serde_json::from_str::<Vec<LegacyTopology>>(&raw) else {
+        return Err("拓扑文件损坏，拒绝覆盖".into());
     };
-    let ssh_hosts = ss_server::ssh::store::load();
-    let mut devices: Vec<crate::device::Device> = Vec::new();
+    let ssh_hosts = assets::hosts(dir)?;
+    let (mut devices, _) = crate::device::read_devices(dir)?;
     let mut wrap = |kind: &str, key: &str| -> Option<String> {
         use crate::device::{Channel, Device, SshChannelConfig};
         let _ = kind;
@@ -189,7 +164,7 @@ fn migrate_legacy(raw: &str) -> (Vec<Topology>, Vec<crate::device::Device>, bool
                 username: h.username.clone(),
                 nickname: h.nickname.clone(),
                 auth: h.auth.clone(),
-                allow_legacy_mac: false,
+                allow_legacy_mac: h.allow_legacy_mac,
             })]
         } else {
             // 本机串口裸名或级联端口键 → 串口通道（port 存原键，默认参数）
@@ -198,7 +173,25 @@ fn migrate_legacy(raw: &str) -> (Vec<Topology>, Vec<crate::device::Device>, bool
                 config: ss_core::SerialConfig::default(),
             }]
         };
-        let name = channels[0].label();
+        // 同一个端点在多套拓扑中复用同一设备 ID，不能只按显示名称去重。
+        if let Some(existing) = devices.iter().find(|d| {
+            d.channels.iter().any(|ch| match (ch, &channels[0]) {
+                (Channel::Ssh(a), Channel::Ssh(b)) => a.id == b.id,
+                (Channel::Serial { port: a, .. }, Channel::Serial { port: b, .. }) => {
+                    a.eq_ignore_ascii_case(b)
+                }
+                _ => false,
+            })
+        }) {
+            return Some(existing.id.clone());
+        }
+        let label = channels[0].label();
+        let mut name = label.clone();
+        let mut n = 2;
+        while devices.iter().any(|d| d.name == name) {
+            name = format!("{label} ({n})");
+            n += 1;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         devices.push(Device {
             id: id.clone(),
@@ -232,16 +225,14 @@ fn migrate_legacy(raw: &str) -> (Vec<Topology>, Vec<crate::device::Device>, bool
             updated_at: t.updated_at,
         })
         .collect();
-    let changed = !devices.is_empty();
-    (migrated, devices, changed)
+    assets::commit(dir, &devices, assets::Partner::Topology, &migrated)?;
+    Ok(migrated)
 }
 
 pub fn save(list: &[Topology]) -> Result<(), String> {
     validate_names(list)?;
     let _g = LOCK.lock().expect("topology store lock poisoned");
-    let p = ss_server::config::config_dir()
-        .map(|d| file_at(&d))
-        .ok_or("无法定位配置目录")?;
+    let p = file_at(&assets::open()?);
     write_locked(&p, list)
 }
 
@@ -267,12 +258,15 @@ pub fn create(
     if name.is_empty() {
         return Err("拓扑名称不能为空白".into());
     }
-    let mut list = load();
+    let _guard = LOCK.lock().unwrap();
+    let dir = assets::open()?;
+    let mut list = load_locked(&dir)?;
     if list.iter().any(|t| t.name == name) {
         return Err(format!("拓扑名称「{name}」已存在，请换一个"));
     }
-    let resolved = resolve_members(members)?;
-    let resolved_links = resolve_links(links, &resolved)?;
+    let devices = crate::device::load_locked(&dir)?;
+    let resolved = resolve_members(&devices, members)?;
+    let resolved_links = resolve_links(&devices, links, &resolved)?;
     let topo = Topology {
         id: uuid::Uuid::new_v4().to_string(),
         name: name.into(),
@@ -283,7 +277,8 @@ pub fn create(
         updated_at: now(),
     };
     list.push(topo.clone());
-    save(&list)?;
+    validate_names(&list)?;
+    write_locked(&file_at(&dir), &list)?;
     Ok(topo)
 }
 
@@ -295,7 +290,10 @@ pub fn update(
     members: Option<&[MemberInput]>,
     links: Option<&[LinkInput]>,
 ) -> Result<Topology, String> {
-    let mut list = load();
+    let _guard = LOCK.lock().unwrap();
+    let dir = assets::open()?;
+    let mut list = load_locked(&dir)?;
+    let devices = crate::device::load_locked(&dir)?;
     let topo = list
         .iter_mut()
         .find(|t| t.id == id || t.name == id.trim())
@@ -311,7 +309,7 @@ pub fn update(
         topo.description = d.trim().into();
     }
     if let Some(m) = members {
-        topo.members = resolve_members(m)?;
+        topo.members = resolve_members(&devices, m)?;
         // members 整体替换而 links 未提供时，剪除指向已移除成员的悬空连线
         // （与画布编辑器删除节点级联删线的语义一致；links 提供时会整体重建，无需处理）。
         if links.is_none() {
@@ -322,35 +320,45 @@ pub fn update(
         }
     }
     if let Some(l) = links {
-        topo.links = resolve_links(l, &topo.members)?;
+        topo.links = resolve_links(&devices, l, &topo.members)?;
     }
     topo.updated_at = now();
     let updated = topo.clone();
-    save(&list)?;
+    validate_names(&list)?;
+    write_locked(&file_at(&dir), &list)?;
     Ok(updated)
 }
 
 pub fn delete(id: &str) -> Result<Topology, String> {
-    let mut list = load();
+    let _guard = LOCK.lock().unwrap();
+    let dir = assets::open()?;
+    let mut list = load_locked(&dir)?;
     let pos = list
         .iter()
         .position(|t| t.id == id || t.name == id.trim())
         .ok_or_else(|| format!("拓扑不存在: {id}"))?;
     let removed = list.remove(pos);
-    save(&list)?;
+    validate_names(&list)?;
+    write_locked(&file_at(&dir), &list)?;
     Ok(removed)
 }
 
 /// 成员解析：device 可传 id 或名称，须存在于注册表；同一设备重复出现时保留
 /// 首个（节点 id 即设备 id，重复成员会让画布渲染未定义）；收集全部错误一次报告。
-fn resolve_members(inputs: &[MemberInput]) -> Result<Vec<TopologyMember>, String> {
+fn resolve_members(
+    devices: &[crate::device::Device],
+    inputs: &[MemberInput],
+) -> Result<Vec<TopologyMember>, String> {
     let mut members = Vec::with_capacity(inputs.len());
     let mut seen = std::collections::HashSet::new();
     let mut errors = Vec::new();
     for input in inputs {
-        match crate::device::find(&input.device) {
+        match devices
+            .iter()
+            .find(|d| d.id == input.device.trim() || d.name == input.device.trim())
+        {
             Some(d) if seen.insert(d.id.clone()) => members.push(TopologyMember {
-                device: d.id,
+                device: d.id.clone(),
                 x: input.x,
                 y: input.y,
                 note: input.note.clone().filter(|n| !n.trim().is_empty()),
@@ -372,19 +380,22 @@ fn resolve_members(inputs: &[MemberInput]) -> Result<Vec<TopologyMember>, String
 /// 连线解析：from/to 经设备解析（id 或名称），须是本拓扑成员且不自环；
 /// 同一对设备（含反向）重复时保留首个（边 id 由设备对构成，重复会撞 id）。
 fn resolve_links(
+    devices: &[crate::device::Device],
     inputs: &[LinkInput],
     members: &[TopologyMember],
 ) -> Result<Vec<TopologyLink>, String> {
     let resolve_end = |raw: &str| -> Result<String, String> {
-        let d =
-            crate::device::find(raw).ok_or_else(|| format!("连线端点「{raw}」不是已注册设备"))?;
+        let d = devices
+            .iter()
+            .find(|d| d.id == raw.trim() || d.name == raw.trim())
+            .ok_or_else(|| format!("连线端点「{raw}」不是已注册设备"))?;
         if !members.iter().any(|m| m.device == d.id) {
             return Err(format!(
                 "连线端点「{raw}」（{}）不是本拓扑成员，请先加入成员",
                 d.name
             ));
         }
-        Ok(d.id)
+        Ok(d.id.clone())
     };
     let mut links = Vec::with_capacity(inputs.len());
     let mut seen = std::collections::HashSet::new();
@@ -455,7 +466,7 @@ mod tests {
     }
 
     /// 建两台设备返回 (nameA, nameB)。
-    async fn seed_devices(state: &ss_server::AppState) -> (String, String) {
+    async fn seed_devices(state: &device_runtime::DeviceRuntime) -> (String, String) {
         let a = unique_name("设备A");
         let b = unique_name("设备B");
         device::create(
@@ -482,7 +493,7 @@ mod tests {
                     port: 22,
                     username: "root".into(),
                     nickname: None,
-                    auth: ss_server::ssh::SshAuthRecord::Agent,
+                    auth: device_runtime::ssh::SshAuthRecord::Agent,
                     allow_legacy_mac: false,
                 })],
             },
@@ -647,9 +658,9 @@ mod tests {
             .into_iter()
             .find(|r| r.id == "ssh-x1")
             .unwrap();
-        ss_server::ssh::store::save(&[rec]).unwrap();
+        device_runtime::ssh::store::save(&[rec]).unwrap();
         // 直接写旧形态文件（绕过 save 的新类型）
-        let dir = ss_server::config::config_dir().unwrap();
+        let dir = device_service::config::config_dir().unwrap();
         let legacy = serde_json::json!([{
             "id": "topo-legacy",
             "name": unique_name("旧拓扑"),

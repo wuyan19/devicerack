@@ -3,17 +3,17 @@
 //! 串口通道内联打开参数（波特率/校验/…），SSH 通道内联主机+认证（admin@ 与
 //! support@ 是一台设备的两条通道）。
 //!
-//! SSH 凭据库（ssh.json）降级为连接层实现细节：设备保存时把 SSH 通道投影进
+//! SSH 凭据库（ssh_hosts.json）降级为连接层实现细节：设备保存时把 SSH 通道投影进
 //! 凭据库（id 稳定 → 端口键 `sshUuid::shell` 跨编辑不变），用户不再直接管理。
 //!
 //! 校验闸门：设备名唯一；串口端口跨设备不共用；SSH id 与 host:port 跨设备
 //! 不重复；SSH 字段完整性。占用粒度即设备级（见 lease.rs）。
 
+use crate::assets::{self, LOCK};
 use serde::{Deserialize, Serialize};
 use ss_core::SerialConfig;
-use ss_server::AppState;
+use device_runtime::DeviceRuntime;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// SSH 通道的完整配置（内联）。id 稳定（= 凭据库键/端口键首段）：编辑保留、
 /// 新建生成——端口寻址与会话池跨编辑不漂移。
@@ -27,7 +27,7 @@ pub struct SshChannelConfig {
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
-    pub auth: ss_server::ssh::SshAuthRecord,
+    pub auth: device_runtime::ssh::SshAuthRecord,
     /// 允许旧版 MAC（hmac-sha1）——只支持旧算法的老交换机才开（同
     /// serial-studio 的按主机开关，投影透传给凭据库/会话建立）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -51,7 +51,7 @@ impl SshChannelConfig {
             port: 22,
             username: "root".into(),
             nickname: None,
-            auth: ss_server::ssh::SshAuthRecord::Agent,
+            auth: device_runtime::ssh::SshAuthRecord::Agent,
             allow_legacy_mac: false,
         }
     }
@@ -67,8 +67,8 @@ impl SshChannelConfig {
 
     /// 投影为凭据库条目（端点固定默认 shell——v1 不做端点管理）。
     /// allow_legacy_mac 透传（老交换机兼容开关，与 serial-studio 同语义）。
-    pub fn to_host_record(&self) -> ss_server::ssh::SshHostRecord {
-        ss_server::ssh::SshHostRecord {
+    pub fn to_host_record(&self) -> device_runtime::ssh::SshHostRecord {
+        device_runtime::ssh::SshHostRecord {
             mac: None,
             sudo: None,
             allow_legacy_mac: self.allow_legacy_mac,
@@ -78,7 +78,7 @@ impl SshChannelConfig {
             username: self.username.trim().into(),
             nickname: self.nickname.clone().filter(|n| !n.trim().is_empty()),
             auth: self.auth.clone(),
-            endpoints: vec![ss_server::ssh::SshEndpointRecord {
+            endpoints: vec![device_runtime::ssh::SshEndpointRecord {
                 name: "shell".into(),
                 r#type: "shell".into(),
                 alias: None,
@@ -144,103 +144,75 @@ pub struct DeviceInput {
 
 // ===== 存储（照 topology store 模式）=====
 
-static LOCK: Mutex<()> = Mutex::new(());
-
 fn file_at(dir: &Path) -> PathBuf {
     dir.join("devices.json")
 }
 
-fn write_locked(p: &Path, list: &[Device]) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(p, json).map_err(|e| format!("写入 {:?} 失败: {}", p, e))?;
-    Ok(())
-}
-
-/// 读 devices.json。原文含 P2.5 的 `"ref"` 标记（SSH 通道引用凭据库）时执行
-/// 一次性迁移：ref 查凭据库展开内联（查无则弃该通道并留痕），串口通道补默认
-/// config；迁完重写。
 pub fn load() -> Vec<Device> {
-    let _g = LOCK.lock().expect("device store lock poisoned");
-    let Some(dir) = ss_server::config::config_dir() else {
-        return Vec::new();
-    };
-    let path = file_at(&dir);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    if !raw.contains("\"ref\"") {
-        return serde_json::from_str(&raw).unwrap_or_default();
-    }
-    // 旧形态迁移
-    #[derive(Deserialize)]
-    struct LegacyChannel {
-        #[serde(rename = "type")]
-        kind: String,
-        #[serde(default)]
-        port: Option<String>,
-        #[serde(default)]
-        r#ref: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct LegacyDevice {
-        id: String,
-        name: String,
-        #[serde(default)]
-        model: String,
-        #[serde(default)]
-        location: String,
-        #[serde(default)]
-        channels: Vec<LegacyChannel>,
-    }
-    let Ok(legacy) = serde_json::from_str::<Vec<LegacyDevice>>(&raw) else {
-        return Vec::new();
-    };
-    let ssh_hosts = ss_server::ssh::store::load();
-    let migrated = legacy
-        .into_iter()
-        .map(|d| Device {
-            id: d.id,
-            name: d.name,
-            model: d.model,
-            location: d.location,
-            channels: d
-                .channels
-                .into_iter()
-                .filter_map(|c| match c.kind.as_str() {
-                    "serial" => c.port.map(|port| Channel::Serial {
-                        port,
-                        config: SerialConfig::default(),
-                    }),
-                    "ssh" => {
-                        let id = c.r#ref?;
-                        let rec = ssh_hosts.iter().find(|h| h.id == id)?;
-                        Some(Channel::Ssh(SshChannelConfig {
-                            id: rec.id.clone(),
-                            host: rec.host.clone(),
-                            port: rec.port,
-                            username: rec.username.clone(),
-                            nickname: rec.nickname.clone(),
-                            auth: rec.auth.clone(),
-                            allow_legacy_mac: false,
-                        }))
-                    }
-                    _ => None,
-                })
-                .collect(),
+    let _g = LOCK.lock().unwrap();
+    assets::open()
+        .and_then(|dir| load_locked(&dir))
+        .unwrap_or_else(|e| {
+            tracing::error!("设备加载失败: {e}");
+            Vec::new()
         })
-        .collect::<Vec<_>>();
-    let _ = write_locked(&path, &migrated);
-    tracing::info!("设备通道已迁移为内联配置形态（{} 台）", migrated.len());
-    migrated
 }
 
-fn save(list: &[Device]) -> Result<(), String> {
-    let _g = LOCK.lock().expect("device store lock poisoned");
-    let p = ss_server::config::config_dir()
-        .map(|d| file_at(&d))
-        .ok_or("无法定位配置目录")?;
-    write_locked(&p, list)
+pub(crate) fn load_locked(dir: &Path) -> Result<Vec<Device>, String> {
+    let (devices, changed) = read_devices(dir)?;
+    if changed {
+        assets::replace(
+            &file_at(dir),
+            &serde_json::to_vec_pretty(&devices).map_err(|e| e.to_string())?,
+        )?;
+    }
+    Ok(devices)
+}
+
+/// 旧拓扑与旧设备同时存在时，先只在内存中展开引用，合并后统一提交。
+pub(crate) fn read_devices(dir: &Path) -> Result<(Vec<Device>, bool), String> {
+    let Some(raw) = assets::read(&file_at(dir))? else {
+        return Ok((Vec::new(), false));
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<Device>>(&raw) {
+        return Ok((list, false));
+    }
+    let mut rows: Vec<serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|_| "设备表损坏，拒绝覆盖")?;
+    let hosts = assets::hosts(dir)?;
+    for row in &mut rows {
+        let Some(channels) = row
+            .get_mut("channels")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        channels.retain_mut(|channel| {
+            if channel["type"] != "ssh" {
+                return true;
+            }
+            let Some(id) = channel["ref"].as_str() else {
+                return true;
+            };
+            let Some(rec) = hosts.iter().find(|h| h.id == id) else {
+                tracing::warn!("旧设备中有悬空 SSH 引用，已跳过该通道");
+                return false;
+            };
+            *channel = serde_json::json!(Channel::Ssh(SshChannelConfig {
+                id: rec.id.clone(),
+                host: rec.host.clone(),
+                port: rec.port,
+                username: rec.username.clone(),
+                nickname: rec.nickname.clone(),
+                auth: rec.auth.clone(),
+                allow_legacy_mac: rec.allow_legacy_mac,
+            }));
+            true
+        });
+    }
+    let list = serde_json::from_value(serde_json::Value::Array(rows))
+        .map_err(|_| "设备表损坏，拒绝覆盖")?;
+    Ok((list, true))
 }
 
 /// 校验（create/update 共用闸门）：名称非空且同表唯一（update 排除自身）；
@@ -324,15 +296,19 @@ fn validate(input: &DeviceInput, self_id: Option<&str>, existing: &[Device]) -> 
                     ));
                 }
                 match &s.auth {
-                    ss_server::ssh::SshAuthRecord::Shared{..}|ss_server::ssh::SshAuthRecord::Encrypted{..}|ss_server::ssh::SshAuthRecord::Credential{..}|ss_server::ssh::SshAuthRecord::Config{..}|ss_server::ssh::SshAuthRecord::Auto{..}=>{
+                    device_runtime::ssh::SshAuthRecord::Shared { .. }
+                    | device_runtime::ssh::SshAuthRecord::Encrypted { .. }
+                    | device_runtime::ssh::SshAuthRecord::Credential { .. }
+                    | device_runtime::ssh::SshAuthRecord::Config { .. }
+                    | device_runtime::ssh::SshAuthRecord::Auto { .. } => {
                         errors.push("仅本机 SSH 设备编辑器可配置此认证方式".into());
                     }
-                    ss_server::ssh::SshAuthRecord::Key { key_path }
+                    device_runtime::ssh::SshAuthRecord::Key { key_path }
                         if key_path.trim().is_empty() =>
                     {
                         errors.push(format!("SSH 通道「{}」的密钥路径不能为空", s.label()));
                     }
-                    ss_server::ssh::SshAuthRecord::Password { password } if password.is_empty() => {
+                    device_runtime::ssh::SshAuthRecord::Password { password } if password.is_empty() => {
                         errors.push(format!(
                             "SSH 通道「{}」缺少密码（编辑时留空=沿用已存密码由前端补齐后提交）",
                             s.label()
@@ -350,35 +326,63 @@ fn validate(input: &DeviceInput, self_id: Option<&str>, existing: &[Device]) -> 
     }
 }
 
-/// trait helper：让错误文案用 label()（避免 match 臂里借用问题的小手段）。
-/// 把设备的 SSH 通道投影进凭据库（ssh.json + SshManager 注册表）。
-/// removed_ids：本次显式删除的通道 id（设备删除路径）——孤儿凭据保留，
-/// 显式删除的不保留。
-fn sync_ssh_registry(devices: &[Device], removed_ids: &[String], state: &AppState) {
-    let mut entries: Vec<ss_server::ssh::SshHostRecord> = devices
-        .iter()
-        .flat_map(|d| {
-            d.channels.iter().filter_map(|c| match c {
-                Channel::Ssh(s) => Some(s.to_host_record()),
-                _ => None,
-            })
-        })
-        .collect();
-    // 保留未归属任何设备的既有凭据（历史孤儿），除非本次显式删除
-    for old in ss_server::ssh::store::load() {
-        let owned = entries.iter().any(|e| e.id == old.id);
-        let removed = removed_ids.contains(&old.id);
-        if !owned && !removed {
-            entries.push(old);
+/// 仅移除本次编辑前属于设备、编辑后不再使用的 SSH 记录。
+fn commit(
+    dir: &Path,
+    devices: &[Device],
+    previous: &[Channel],
+    changed_id: &str,
+    state: &DeviceRuntime,
+) -> Result<(), String> {
+    device_runtime::ssh::managed::with_registry_lock(|| {
+        let mut entries = assets::hosts(dir)?;
+        // 只更新本次编辑涉及的通道，避免覆盖其它设备已迁移的认证引用和端点别名。
+        let channels = devices
+            .iter()
+            .find(|d| d.id == changed_id)
+            .map(|d| d.channels.as_slice())
+            .unwrap_or_default();
+        let owned_before = |id: &str| {
+            previous
+                .iter()
+                .any(|ch| matches!(ch,Channel::Ssh(s) if s.id == id))
+        };
+        entries.retain(|old| {
+            !owned_before(&old.id)
+                || channels
+                    .iter()
+                    .any(|ch| matches!(ch,Channel::Ssh(s) if s.id == old.id))
+        });
+        for channel in channels {
+            let Channel::Ssh(ssh) = channel else { continue };
+            let mut next = ssh.to_host_record();
+            if let Some(old) = entries.iter_mut().find(|h| h.id == ssh.id) {
+                if !owned_before(&ssh.id) {
+                    return Err("SSH 通道 id 与既有登记冲突".into());
+                }
+                if previous.contains(channel) {
+                    continue;
+                }
+                next.endpoints.clone_from(&old.endpoints);
+                if old.host == next.host && old.port == next.port && old.username == next.username {
+                    next.mac.clone_from(&old.mac);
+                    next.sudo.clone_from(&old.sudo);
+                }
+                *old = next;
+            } else {
+                entries.push(next);
+            }
         }
-    }
-    if ss_server::ssh::store::save(&entries).is_ok() {
+        assets::commit(dir, devices, assets::Partner::Ssh, &entries)?;
         state.ssh.update_registry(entries);
-    }
+        Ok(())
+    })
 }
 
-pub fn create(input: &DeviceInput, state: &AppState) -> Result<Device, String> {
-    let mut list = load();
+pub fn create(input: &DeviceInput, state: &DeviceRuntime) -> Result<Device, String> {
+    let _g = LOCK.lock().unwrap();
+    let dir = assets::for_state(state)?;
+    let mut list = load_locked(&dir)?;
     validate(input, None, &list)?;
     let dev = Device {
         id: uuid::Uuid::new_v4().to_string(),
@@ -388,8 +392,7 @@ pub fn create(input: &DeviceInput, state: &AppState) -> Result<Device, String> {
         channels: normalize_channels(input.channels.clone()),
     };
     list.push(dev.clone());
-    save(&list)?;
-    sync_ssh_registry(&list, &[], state);
+    commit(&dir, &list, &[], &dev.id, state)?;
     Ok(dev)
 }
 
@@ -407,8 +410,10 @@ fn normalize_channels(channels: Vec<Channel>) -> Vec<Channel> {
         .collect()
 }
 
-pub fn update(id: &str, input: &DeviceInput, state: &AppState) -> Result<Device, String> {
-    let mut list = load();
+pub fn update(id: &str, input: &DeviceInput, state: &DeviceRuntime) -> Result<Device, String> {
+    let _g = LOCK.lock().unwrap();
+    let dir = assets::for_state(state)?;
+    let mut list = load_locked(&dir)?;
     validate(input, Some(id), &list)?;
     let dev = list
         .iter_mut()
@@ -417,21 +422,26 @@ pub fn update(id: &str, input: &DeviceInput, state: &AppState) -> Result<Device,
     dev.name = input.name.trim().into();
     dev.model = input.model.trim().into();
     dev.location = input.location.trim().into();
-    dev.channels = normalize_channels(input.channels.clone());
+    let previous = std::mem::replace(
+        &mut dev.channels,
+        normalize_channels(input.channels.clone()),
+    );
     let updated = dev.clone();
-    save(&list)?;
-    sync_ssh_registry(&list, &[], state);
+    commit(&dir, &list, &previous, id, state)?;
     Ok(updated)
 }
 
 /// 删除设备；被拓扑引用时拒绝并列出拓扑名。其 SSH 通道的凭据随之删除。
-pub fn delete(id: &str, state: &AppState) -> Result<Device, String> {
-    let mut list = load();
+pub fn delete(id: &str, state: &DeviceRuntime) -> Result<Device, String> {
+    let _g = LOCK.lock().unwrap();
+    let dir = assets::for_state(state)?;
+    let topologies = crate::topology::load_locked(&dir)?;
+    let mut list = load_locked(&dir)?;
     let pos = list
         .iter()
         .position(|d| d.id == id)
         .ok_or_else(|| format!("设备不存在: {id}"))?;
-    let referrers: Vec<String> = crate::topology::load()
+    let referrers: Vec<String> = topologies
         .into_iter()
         .filter(|t| t.members.iter().any(|m| m.device == id))
         .map(|t| t.name)
@@ -443,16 +453,7 @@ pub fn delete(id: &str, state: &AppState) -> Result<Device, String> {
         ));
     }
     let removed = list.remove(pos);
-    save(&list)?;
-    let removed_ids: Vec<String> = removed
-        .channels
-        .iter()
-        .filter_map(|c| match c {
-            Channel::Ssh(s) => Some(s.id.clone()),
-            _ => None,
-        })
-        .collect();
-    sync_ssh_registry(&list, &removed_ids, state);
+    commit(&dir, &list, &removed.channels, id, state)?;
     Ok(removed)
 }
 
@@ -485,7 +486,7 @@ mod tests {
     use crate::test_support::{
         ensure_test_config_dir, make_state, reset_stores, unique_name, STORE_LOCK,
     };
-    use ss_server::ssh::SshAuthRecord;
+    use device_runtime::ssh::SshAuthRecord;
 
     /// allow_legacy_mac 投影透传（老交换机 hmac-sha1 兼容开关）。
     #[test]
@@ -557,6 +558,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn projection_failure_is_reported() {
+        let _g = STORE_LOCK.lock().unwrap();
+        ensure_test_config_dir();
+        reset_stores();
+        let state = make_state();
+        let path = device_service::config::config_dir()
+            .unwrap()
+            .join("ssh_hosts.json");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        let result = create(&input("failure", vec![ssh("192.0.2.7", "root")]), &state);
+        std::fs::remove_dir(path).unwrap();
+        assert!(result.is_err());
+        assert!(load().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_second_write_rolls_back_crud() {
+        let _g = STORE_LOCK.lock().unwrap();
+        ensure_test_config_dir();
+        reset_stores();
+        let state = make_state();
+        let original = state.ssh.registry_snapshot();
+        device_runtime::ssh::store::save(&original).unwrap();
+        let a = input("failure", vec![ssh("192.0.2.7", "root")]);
+        assets::FAIL_SECOND.with(|f| f.set(true));
+        assert!(create(&a, &state).is_err());
+        assert!(load().is_empty());
+        assert_eq!(state.ssh.registry_snapshot(), original);
+        let dev = create(&a, &state).unwrap();
+        let snapshot = state.ssh.registry_snapshot();
+        let b = input("new", vec![ssh("192.0.2.8", "root")]);
+        for deleting in [false, true] {
+            assets::FAIL_SECOND.with(|f| f.set(true));
+            let result = if deleting {
+                delete(&dev.id, &state)
+            } else {
+                update(&dev.id, &b, &state)
+            };
+            assert!(result.is_err());
+            assert_eq!(load(), vec![dev.clone()]);
+            assert_eq!(state.ssh.registry_snapshot(), snapshot);
+            assert_eq!(device_runtime::ssh::store::load(), snapshot);
+        }
+        update(&dev.id, &b, &state).unwrap();
+        assert_eq!(state.ssh.registry_snapshot().len(), original.len() + 1);
+        delete(&dev.id, &state).unwrap();
+        assert_eq!(device_runtime::ssh::store::load(), original);
+    }
+
+    #[tokio::test]
     async fn crud_projection_and_exclusivity() {
         let _g = STORE_LOCK.lock().unwrap();
         ensure_test_config_dir();
@@ -579,7 +631,7 @@ mod tests {
             Channel::Ssh(s) => s.id.clone(),
             _ => unreachable!(),
         };
-        assert!(ss_server::ssh::store::load().iter().any(|h| h.id == ssh_id));
+        assert!(device_runtime::ssh::store::load().iter().any(|h| h.id == ssh_id));
         assert!(state.ssh.registry_snapshot().iter().any(|h| h.id == ssh_id));
 
         // 同地址二注册拒绝；串口冲突拒绝；缺密码拒绝
@@ -618,7 +670,7 @@ mod tests {
             s.id = ssh_id.clone();
         }
         let _ = update(&a.id, &updated_input, &state).unwrap();
-        let reg = ss_server::ssh::store::load();
+        let reg = device_runtime::ssh::store::load();
         assert_eq!(
             reg.iter().find(|h| h.id == ssh_id).unwrap().host,
             "192.0.2.71"
@@ -632,7 +684,7 @@ mod tests {
 
         // 删除 → 凭据随之删除（显式 removed）
         delete(&a.id, &state).unwrap();
-        assert!(!ss_server::ssh::store::load().iter().any(|h| h.id == ssh_id));
+        assert!(!device_runtime::ssh::store::load().iter().any(|h| h.id == ssh_id));
         assert!(delete(&a.id, &state).is_err());
     }
 
@@ -649,9 +701,9 @@ mod tests {
             .into_iter()
             .find(|r| r.id == "ssh-x1")
             .unwrap();
-        ss_server::ssh::store::save(&[rec]).unwrap();
+        device_runtime::ssh::store::save(&[rec]).unwrap();
         // 旧形态 devices.json：serial 无 config、ssh 用 ref；ref 悬空的那条被弃
-        let dir = ss_server::config::config_dir().unwrap();
+        let dir = device_service::config::config_dir().unwrap();
         let legacy = serde_json::json!([{
             "id": "dev-legacy",
             "name": unique_name("旧设备"),

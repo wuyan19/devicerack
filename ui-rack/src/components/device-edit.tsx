@@ -6,16 +6,7 @@ import { useRef, useState } from "react";
 import { useDialogA11y, useDialogKeys } from "../primitives";
 import { BAUD_RATES } from "../lib";
 import type { Device, DeviceChannel } from "../api";
-import type { SshAuth, SerialConfig } from "../types";
-
-const DEFAULT_CONFIG: SerialConfig = {
-  baud_rate: 115200,
-  data_bits: "eight",
-  stop_bits: "one",
-  parity: "none",
-  flow_control: "none",
-  line_ending: "lf",
-};
+import { DEFAULT_SERIAL_CONFIG as DEFAULT_CONFIG, type SshAuth, type SerialConfig } from "../types";
 
 type SerialCh = Extract<DeviceChannel, { type: "serial" }>;
 type SshCh = Extract<DeviceChannel, { type: "ssh" }>;

@@ -12,8 +12,6 @@ export async function tauriInvoke<T = unknown>(cmd: string, args?: Record<string
   return internals.invoke(cmd, args);
 }
 
-export const REPO_URL = "https://github.com/wuyan19/serial-studio";
-
 export const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
 /** 复制到系统剪贴板：安全上下文走 navigator.clipboard，缺失/失败降级 execCommand

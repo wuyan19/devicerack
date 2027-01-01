@@ -28,7 +28,7 @@ pub fn log(
     keys: &[String],
     detail: &str,
 ) {
-    let Some(dir) = ss_server::config::config_dir() else {
+    let Some(dir) = device_service::config::config_dir() else {
         return;
     };
     let line = json!({
