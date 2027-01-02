@@ -46,7 +46,7 @@ async fn shutdown_signal() {
         signal::ctrl_c().await.unwrap();
     };
     let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate)
+        signal::unix::signal(signal::unix::SignalKind::terminate())
             .unwrap()
             .recv()
             .await;
